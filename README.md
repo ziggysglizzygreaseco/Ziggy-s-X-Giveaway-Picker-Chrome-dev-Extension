@@ -13,7 +13,10 @@ A Chrome extension that picks random winners for a giveaway post on X, using you
 
 ## How to use
 1. Paste the giveaway post link.
-2. Set the rules: must-follow accounts (add as chips; winners must follow all of them), must like, must comment, and repost **or** quote. Every rule you switch on is required.
+2. Set the rules: must-follow accounts (add as chips; winners must follow all of them), must like, must comment, and one **Repost / Quote** entry mode:
+   - **Repost** — only people who reposted
+   - **Quote** — only people who quote-tweeted
+   - **Repost or Quote** — either action counts (the old combined rule; default)
 3. Choose 1–3 sweeps (default 2). More sweeps is more thorough: each re-reads the lists and merges new names, without duplicates.
 4. Click **Collect from X**, then **Pick winners**.
 
@@ -28,9 +31,19 @@ A Chrome extension that picks random winners for a giveaway post on X, using you
 ## V1.5
 Verify followage now finds the "Follows you" tag more reliably — it matches X's current label no matter how it's capitalized, also looks for the words "Follows you" beside the handle, waits up to about 30 seconds, and will not mark "not following" unless the tag is clearly missing after that check. A "Follow back" button is only backup; if the check still isn't sure, the entry stays needs review so you can try again.
 
+## V1.6
+You can add more than one giveaway post to the same entry with the **+** button (and remove an extra line with **×**). Collect reads every listed post and merges the names: each person still counts once, even if they engaged with more than one post. A rule such as "liked" is met if they did it on any of the posts. Coverage and the sweep log show numbers per post plus a combined total (still not a percentage of unique people).
+
+## V1.7
+This version is about a more reliable Collect, plus a plain-English choice for comment, repost, and quote. Hidden and nested replies are opened more thoroughly. If X rate-limits or a list stalls, the reader waits, retries, and nudges the page instead of stopping early. Names already loaded by X are also picked up. Links from `mobile.x.com` work. Follow checks scan a longer Following list. If Chrome runs out of storage, you get a warning instead of a silent failure.
+
+## V1.8
+- **Pick hang fixed:** live re-checks during Pick no longer stall forever when X's "more pages" hints linger after the visible list is done. Verification scans finish after idle / no-growth with a few nudges, and each live list check has a 3-minute ceiling.
+- **Three entry modes:** **Repost**, **Quote**, and **Repost or Quote** (default; same as the old combined rule). Comment is no longer mixed into an any-one / every-one group with them.
+
 ## Limits
 - X controls what it shows. Lists can load slowly, be hidden, or be incomplete, and page layouts change.
-- Comment checks can count replies anywhere in the conversation, not only direct replies.
+- Comment checks can count replies anywhere in the conversation, including nested replies, not only direct replies.
 - The "Follows you" tag only shows for the X account you're logged into. For multiple accounts, it cannot auto-reverify followage. Those stay needs review ("Can't auto-check") for you to check with the profile link.
 - Results are best effort, not a guarantee. Review winners before announcing them.
 

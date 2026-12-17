@@ -96,6 +96,7 @@ input:focus {
 
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .hint { margin: 6px 0 0; color: var(--muted); font-size: 11px; }
+#seedUsed { white-space: pre-wrap; word-break: break-all; }
 .cele-note { color: var(--accent-3); }
 
 .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
@@ -200,3 +201,16 @@ button.verify { font-size: 11px; padding: 2px 9px; border: 1px solid #ffb020; ba
 button.verify:disabled { opacity: .4; cursor: default; }
 .verify-note { font-size: 10px; opacity: .75; }
 .verify-result { font-size: 11px; margin: 2px 0; opacity: .9; }
+
+/* V1.6 multiple post links */
+.post-url-list { display: flex; flex-direction: column; gap: 6px; }
+.post-row { display: flex; gap: 6px; align-items: center; }
+.post-row input[type="url"] { flex: 1; width: auto; min-width: 0; }
+button.post-add, button.post-remove {
+  flex: 0 0 28px; width: 28px; padding: 4px 0; font-size: 16px; line-height: 1;
+}
+
+/* V1.7 any-one / every-one choice for comment, repost, and quote */
+.mode-box { margin: 8px 0 0; padding: 8px 10px 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--quiet); }
+.mode-box legend { padding: 0 6px; color: var(--accent-3); font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; }
+.mode-box .row { font-weight: 500; }

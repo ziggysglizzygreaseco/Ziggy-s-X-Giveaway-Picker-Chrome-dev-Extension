@@ -22,11 +22,12 @@
 
     <section>
       <label for="postUrl">Giveaway post link</label>
-      <input id="postUrl" type="url" placeholder="https://x.com/…/status/…" autocomplete="off" />
+      <div id="postUrlList" class="post-url-list"></div>
+      <p class="hint">Use <b>+</b> to add another post, for example a later repost of the same giveaway. Results are combined, and each person still counts once.</p>
     </section>
 
     <section>
-      <h2>Eligibility (every switch on is required)</h2>
+      <h2>Eligibility</h2>
       <label class="row"><input type="checkbox" id="reqFollow" checked /> Must follow</label>
       <div id="followWrap">
         <label for="followHandle">@ they must follow</label>
@@ -40,7 +41,14 @@
       </div>
       <label class="row"><input type="checkbox" id="reqLike" checked /> Must like</label>
       <label class="row"><input type="checkbox" id="reqComment" /> Must comment (any reply)</label>
-      <label class="row"><input type="checkbox" id="reqRepostOrQuote" checked /> Repost or quote tweet</label>
+      <fieldset id="repostModeBox" class="mode-box">
+        <legend>Repost / Quote entry</legend>
+        <label class="row"><input type="radio" name="repostMode" id="repostModeOff" value="off" /> Not required</label>
+        <label class="row"><input type="radio" name="repostMode" id="repostModeRepost" value="repost" /> Repost</label>
+        <label class="row"><input type="radio" name="repostMode" id="repostModeQuote" value="quote" /> Quote</label>
+        <label class="row"><input type="radio" name="repostMode" id="repostModeEither" value="repostOrQuote" checked /> Repost or Quote</label>
+        <p class="hint">Pick one. <b>Repost or Quote</b> matches the old combined rule (either action counts). Must like, Must follow, and Must comment stay required on their own when turned on.</p>
+      </fieldset>
       <label for="excludeInput">Exclude this @</label>
       <div id="excludeChips" class="chips" aria-label="Excluded accounts"></div>
       <input id="excludeInput" type="text" placeholder="@handle — press Enter to exclude" autocomplete="off" />

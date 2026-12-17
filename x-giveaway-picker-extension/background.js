@@ -8,9 +8,13 @@
 
 
 const DEFAULT_FORM = {postUrl:'', requireFollow:true, followHandles:[], requireLike:true,
-  requireComment:false, requireRepostOrQuote:true, excludeHandles:[], winnerCount:1, seedText:'', sweeps:2};
+  requireComment:false, repostMode:'repostOrQuote',
+  requireRepost:false, requireQuote:false, requireRepostOrQuote:true,
+  excludeHandles:[], winnerCount:1, seedText:'', sweeps:2};
+const REPOST_MODES = new Set(['off','repost','quote','repostOrQuote']);
 const FOLLOW_TIMEOUT_MS = 150000;        // one winner's following check (hung checks are skipped)
 const SCAN_TIMEOUT_MS = 35 * 60 * 1000;  // safety ceiling for a big likes/reposts/replies scan
+const VERIFY_SCAN_TIMEOUT_MS = 3 * 60 * 1000; // live re-check of one list during Pick (must not hang for 35m)
 const MAX_SECOND_PASS_ROUNDS = 12;       // live re-check rounds per draw/redraw (stops endless repicks)
 const LEGACY_FORM_KEYS = ['bonusFollows','mainAccount','bonusHandles','bonusDraft'];
 
@@ -69,7 +73,13 @@ const ready = (async () => {
 // Serialized state writes, broadcast to any open popup/panel.
 function patch(values) {
   const next = writeQueue.then(async () => {await ready; Object.assign(state, values);
-    await chrome.storage.local.set({zgState:state});
+    try { await chrome.storage.local.set({zgState:state}); }
+    catch (e) {
+      const msg = String(e && e.message || e);
+      if (/quota|quota_bytes/i.test(msg)) {
+        state.status = (state.status || '') + ' Chrome storage is full, so the latest progress may not have been saved.';
+      } else throw e;
+    }
     chrome.runtime.sendMessage({type:'PROGRESS', status:state.status}).catch(() => {});
   });
   writeQueue = next.catch(() => {}); return next;
@@ -86,6 +96,36 @@ function cleanForm(raw) {
   delete f.excludeHandle;
   f.winnerCount = Math.max(1, Math.min(50, Number.parseInt(f.winnerCount,10) || 1));
   f.sweeps = Math.max(1, Math.min(3, Number.parseInt(f.sweeps,10) || 2)); // Collect sweeps 1–3, default 2
+  // V1.8: one of Repost / Quote / Repost or Quote (or off). Migrate older saved shapes.
+  // Only trust repostMode when the caller set it — DEFAULT_FORM's value must not skip migration.
+  let mode = raw && Object.prototype.hasOwnProperty.call(raw, 'repostMode')
+    ? String(raw.repostMode || '').trim() : '';
+  if (!REPOST_MODES.has(mode)) {
+    const hadSeparate = raw && ('requireRepost' in raw || 'requireQuote' in raw);
+    const rr = !!(raw?.requireRepost);
+    const rq = !!(raw?.requireQuote);
+    if (hadSeparate) {
+      // V1.7 dual switches (+ and/or) → discrete mode. "Both required" folds into combined.
+      if (rr && rq) mode = 'repostOrQuote';
+      else if (rr) mode = 'repost';
+      else if (rq) mode = 'quote';
+      else mode = 'off';
+    } else if (raw && Object.prototype.hasOwnProperty.call(raw, 'requireRepostOrQuote')) {
+      mode = raw.requireRepostOrQuote ? 'repostOrQuote' : 'off';
+    } else {
+      mode = 'repostOrQuote'; // default matches the old combined rule
+    }
+  }
+  f.repostMode = mode;
+  f.requireRepost = mode === 'repost';
+  f.requireQuote = mode === 'quote';
+  f.requireRepostOrQuote = mode === 'repostOrQuote';
+  delete f.groupMode;
+  const lines = Array.isArray(raw?.postUrls) && raw.postUrls.length
+    ? raw.postUrls.map(u => String(u ?? ''))
+    : [raw?.postUrl != null ? String(raw.postUrl) : (f.postUrl || '')];
+  f.postUrl = lines.find(u => u.trim()) || lines[0] || '';
+  if (lines.length > 1) f.postUrls = lines; else delete f.postUrls;
   return f;
 }
 
@@ -96,9 +136,27 @@ const hardFollows = f => f.requireFollow ? f.followHandles : [];
 function postBase(url) {
   const u = new URL(url);
   const m = u.pathname.match(/^\/([\w]{1,15})\/status\/(\d+)\/?$/);
-  if (!['x.com','www.x.com','twitter.com','www.twitter.com'].includes(u.hostname) || !m) throw Error('Enter a valid X post link.');
+  if (!['x.com','www.x.com','mobile.x.com','twitter.com','www.twitter.com','mobile.twitter.com'].includes(u.hostname) || !m) throw Error('Enter a valid X post link.');
   return `https://x.com/${m[1]}/status/${m[2]}`;
 }
+const tryPostBase = url => {try {return postBase(String(url || '').trim());} catch {return null;}};
+// Typed lines as saved (may include blanks). Old single postUrl loads as a one-line list.
+const postLines = f => Array.isArray(f?.postUrls) && f.postUrls.length
+  ? f.postUrls.map(u => String(u ?? ''))
+  : [f?.postUrl != null ? String(f.postUrl) : ''];
+// Valid unique canonical links; blank, duplicate and invalid lines are ignored.
+function postList(f) {
+  const out = [], seen = new Set();
+  for (const line of postLines(f)) {
+    const base = tryPostBase(line);
+    if (!base) continue;
+    const key = base.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key); out.push(base);
+  }
+  return out;
+}
+const samePosts = (a,b) => postList(a).join('\n') === postList(b).join('\n');
 const postAuthor = url => {try {return norm(new URL(postBase(url)).pathname.split('/')[1]);} catch {return '';}};
 
 function check(token) {if (stopFlag || job !== token) throw Error('Stopped.');}
@@ -136,7 +194,12 @@ async function page(token,url,mode,options={}) {
       }
       await delay(1000); assertActive();
       try {await chrome.tabs.sendMessage(tab.id,{type:'PING'});}
-      catch {assertActive(); await chrome.scripting.executeScript({target:{tabId:tab.id},files:['content.js']});}
+      catch {
+        assertActive();
+        await chrome.scripting.executeScript({target:{tabId:tab.id},files:['page-hook.js'],world:'MAIN'}).catch(()=>{});
+        await chrome.scripting.executeScript({target:{tabId:tab.id},files:['content.js']});
+      }
+      await chrome.scripting.executeScript({target:{tabId:tab.id},files:['page-hook.js'],world:'MAIN'}).catch(()=>{});
       assertActive();
       // content.js acks immediately and reports the result later via PAGE_RESULT.
       const completion = new Promise((resolve,reject) => token.pending.set(tab.id,{resolve,reject}));
@@ -172,30 +235,46 @@ async function page(token,url,mode,options={}) {
 
 const excluded = (form,h) => form.excludeHandles.includes(h);
 
-// Unique candidates = union of every enabled engagement bucket, minus exclusions.
-function pool(buckets, form) {
-  const sets = [];
-  if (form.requireLike) sets.push(buckets.liked || []);
-  if (form.requireComment) sets.push(buckets.commented || []);
-  if (form.requireRepostOrQuote) sets.push(buckets.repostOrQuote || []);
-  return [...new Set(sets.flat())].filter(h => valid(h) && !excluded(form,h)).sort();
+// Repost/Quote mode check (one of three discrete modes). Safe on missing lists.
+function repostModeOK(h, f, b) {
+  const mode = f.repostMode || (f.requireRepost ? 'repost' : f.requireQuote ? 'quote' : f.requireRepostOrQuote ? 'repostOrQuote' : 'off');
+  if (mode === 'off') return true;
+  const reposted = new Set(b.reposted || []);
+  const quoted = new Set(b.quoted || []);
+  const rq = new Set([...(b.repostOrQuote || []), ...reposted, ...quoted]);
+  if (mode === 'repost') return reposted.has(h);
+  if (mode === 'quote') return quoted.has(h);
+  return rq.has(h); // repostOrQuote
 }
 
-// AND rule: the candidate must be in every enabled bucket.
-function engagementOK(h,f,b) {
-  return (!f.requireLike || (b.liked||[]).includes(h)) &&
-    (!f.requireComment || (b.commented||[]).includes(h)) &&
-    (!f.requireRepostOrQuote || (b.repostOrQuote||[]).includes(h)) && !excluded(f,h);
+function pool(buckets, form) {
+  const b = buckets || {};
+  const sets = [];
+  if (form.requireLike) sets.push(b.liked || []);
+  if (form.requireComment) sets.push(b.commented || []);
+  if (form.requireRepost) sets.push(b.reposted || []);
+  if (form.requireQuote) sets.push(b.quoted || []);
+  if (form.requireRepostOrQuote) sets.push(b.repostOrQuote || [], b.reposted || [], b.quoted || []);
+  return [...new Set(sets.flat())].filter(h => valid(h) && !excluded(form,h) && engagementOK(h,form,b)).sort();
 }
+
+// AND across like / comment / the chosen repost mode.
+function engagementOK(h,f,b) {
+  const buckets = b || {};
+  return (!f.requireLike || (buckets.liked||[]).includes(h)) &&
+    (!f.requireComment || (buckets.commented||[]).includes(h)) &&
+    repostModeOK(h,f,buckets) && !excluded(f,h);
+}
+
 
 /*
  * Winner chips. Active draw rules show their LIVE second-pass result; scraped buckets for
  * rules that were not active still show the collected green/red chip (V0.9 behavior).
  * review chips carry an href so the UI can render a clickable "needs review" link.
  */
-const RULE_LABELS = {like:'liked', comment:'commented', repostOrQuote:'reposted or quoted'};
+const RULE_LABELS = {like:'liked', comment:'commented', repost:'reposted', quote:'quoted', repostOrQuote:'reposted or quoted'};
 function actionChips(h,f,b,detail) {
-  const chips = [], base = postBase(f.postUrl), rules = detail?.rules || {};
+  const chips = [], base = (postList(f)[0] || tryPostBase(f.postUrl)), rules = detail?.rules || {};
   for (const [t,r] of Object.entries(detail?.follows || {})) {
     if (r.state === 'confirmed') chips.push({label:`follows @${t} · ${r.path.replaceAll('-',' ')}`, ok:true});
     // V1.4 Verify followage: viewer is @t and the profile clearly has no "Follows you" tag. Red, never auto-removed.
@@ -209,12 +288,16 @@ function actionChips(h,f,b,detail) {
     else chips.push({label:`${RULE_LABELS[key]} · not seen live`, ok:false, title:r.reason});
   };
   if (rules.like) ruleChip('like',`${base}/likes`);
-  else if (b.liked) chips.push({label:'liked', ok:b.liked.includes(h)});
+  else if (b.liked) chips.push({label:'liked', ok:(b.liked||[]).includes(h)});
+  if (rules.repost) ruleChip('repost',`${base}/retweets`);
+  else if (b.reposted) chips.push({label:'reposted', ok:(b.reposted||[]).includes(h)});
+  if (rules.quote) ruleChip('quote', `${base}/quotes`);
+  else if (b.quoted) chips.push({label:'quoted', ok:(b.quoted||[]).includes(h)});
   if (rules.repostOrQuote) ruleChip('repostOrQuote',`${base}/retweets`);
-  else if (b.reposted || b.quoted || b.repostOrQuote)
+  else if (!rules.repost && !rules.quote && (b.reposted || b.quoted || b.repostOrQuote))
     chips.push({label:'reposted or quoted', ok:[...(b.reposted||[]),...(b.quoted||[]),...(b.repostOrQuote||[])].includes(h)});
   if (rules.comment) ruleChip('comment',base);
-  else if (b.commented) chips.push({label:'commented', ok:b.commented.includes(h)});
+  else if (b.commented) chips.push({label:'commented', ok:(b.commented||[]).includes(h)});
   return chips;
 }
 
@@ -235,55 +318,84 @@ function seededOrder(items, seed) {
 // is cleared between sweeps. All sweeps use the same rule snapshot `f`. Stop/error keeps what finished.
 async function collect(token,f) {
   const SWEEPS = f.sweeps;
-  const base = postBase(f.postUrl), buckets = {}, followHints = {}, diagnostics = {};
+  const posts = postList(f);
+  if (!posts.length) throw Error('Enter a valid X post link.');
+  const multi = posts.length > 1;
+  const buckets = {}, followHints = {}, diagnostics = {};
+  const postBuckets = Object.fromEntries(posts.map(u => [u, {}]));
   let sweep = 1;
   /*
    * Persistent sweep log (saved in zgState like the lists themselves; counts only, no handles).
    * Per sweep: per action raw handles read this sweep, NEW to that action's merged list, merged total;
    * repost-or-quote combined; and NEW unique people across all enabled lists (Set union delta).
+   * Multiple posts: per-post entries plus a combined total (each person counted once).
    */
-  const unionOf = () => new Set(['liked','reposted','quoted','commented'].flatMap(k => buckets[k] || []));
-  const sweepLog = {sweeps:SWEEPS, entries:[]};
+  const unionOf = (b=buckets) => new Set(['liked','reposted','quoted','commented'].flatMap(k => b[k] || []));
+  const sweepLog = multi ? {sweeps:SWEEPS, posts:posts.map(url => ({url, entries:[]})), combined:{entries:[]}}
+    : {sweeps:SWEEPS, entries:[]};
   let entry = null;
-  const startSweep = async () => {
-    entry = {sweep, status:'in-progress', actions:{}, rqStart:(buckets.repostOrQuote || []).length, unionStart:unionOf().size, unionNew:0, unionTotal:unionOf().size};
-    sweepLog.entries.push(entry); await patch({sweepLog:clone(sweepLog)});
+  const beginEntry = (b, list) => {
+    const e = {sweep, status:'in-progress', actions:{}, rqStart:(b.repostOrQuote || []).length, unionStart:unionOf(b).size, unionNew:0, unionTotal:unionOf(b).size};
+    list.push(e); return e;
   };
-  async function scan(key,url,mode,opts={}) {
-    check(token); await patch({status:`Sweep ${sweep}/${SWEEPS} · Collecting ${mode}…`});
-    const res = await page(token,url,mode,opts); check(token);
-    const before = (buckets[key] || []).length;
-    const fresh = [...new Set(res.handles.map(norm).filter(valid))];
-    buckets[key] = [...new Set([...(buckets[key] || []), ...fresh])];
-    if (buckets.reposted && buckets.quoted) buckets.repostOrQuote = [...new Set([...buckets.reposted,...buckets.quoted])];
-    entry.actions[key] = {raw:fresh.length, new:buckets[key].length-before, total:buckets[key].length, capped:!!res.diagnostics?.capped};
-    if (buckets.repostOrQuote && (key==='quoted' || key==='reposted'))
-      entry.actions.repostOrQuote = {new:buckets.repostOrQuote.length-entry.rqStart, total:buckets.repostOrQuote.length};
-    const u = unionOf().size; entry.unionNew = u - entry.unionStart; entry.unionTotal = u;
-    Object.assign(followHints,res.followHints || {}); diagnostics[`${key}#${sweep}`] = res.diagnostics;
-    await patch({buckets:{...buckets}, eligible:pool(buckets,f), followHints:{...followHints}, diagnostics:{...diagnostics}, sweepLog:clone(sweepLog),
-      status:`Sweep ${sweep}/${SWEEPS} · ${mode}: ${buckets[key].length} total (+${buckets[key].length-before} new)${res.diagnostics?.capped ? ' (safety limit reached)' : ''}.`});
-  }
+  const snapshotCombined = (status='complete', error) => {
+    const actions = {};
+    for (const [k,v] of Object.entries(buckets)) if (Array.isArray(v)) actions[k] = {raw:v.length, new:v.length, total:v.length, capped:false};
+    const u = unionOf().size;
+    sweepLog.combined = {entries:[{sweep:1, status, actions, rqStart:0, unionStart:0, unionNew:u, unionTotal:u, ...(error ? {error} : {})}]};
+  };
+  const absorb = (b,e,key,fresh,diag) => {
+    const before = (b[key] || []).length;
+    b[key] = [...new Set([...(b[key] || []), ...fresh])];
+    if (b.reposted && b.quoted) b.repostOrQuote = [...new Set([...b.reposted,...b.quoted])];
+    e.actions[key] = {raw:fresh.length, new:b[key].length-before, total:b[key].length, capped:!!diag?.capped};
+    if (b.repostOrQuote && (key==='quoted' || key==='reposted'))
+      e.actions.repostOrQuote = {new:b.repostOrQuote.length-e.rqStart, total:b.repostOrQuote.length};
+    const u = unionOf(b).size; e.unionNew = u - e.unionStart; e.unionTotal = u;
+    return before;
+  };
   try {
-  for (; sweep <= SWEEPS; sweep++) {
-    await startSweep();
-    if (f.requireLike) await scan('liked',`${base}/likes`,'likes');
-    if (f.requireRepostOrQuote) {
-      await scan('reposted',`${base}/retweets`,'retweets');
-      await scan('quoted',`${base}/quotes`,'quotes');
+  for (let i = 0; i < posts.length; i++) {
+    const base = posts[i], local = postBuckets[base];
+    const postEntries = multi ? sweepLog.posts[i].entries : sweepLog.entries;
+    for (sweep = 1; sweep <= SWEEPS; sweep++) {
+      entry = beginEntry(multi ? local : buckets, postEntries);
+      await patch({sweepLog:clone(sweepLog)});
+      const tag = multi ? `Sweep ${sweep}/${SWEEPS} · Post ${i+1}/${posts.length}` : `Sweep ${sweep}/${SWEEPS}`;
+      async function scan(key,url,mode,opts={}) {
+        check(token); await patch({status:`${tag} · Collecting ${mode}…`});
+        const res = await page(token,url,mode,opts); check(token);
+        const fresh = [...new Set(res.handles.map(norm).filter(valid))];
+        const before = multi ? (buckets[key] || []).length : 0;
+        absorb(multi ? local : buckets, entry, key, fresh, res.diagnostics);
+        if (multi) {
+          buckets[key] = [...new Set([...(buckets[key] || []), ...fresh])];
+          if (buckets.reposted && buckets.quoted) buckets.repostOrQuote = [...new Set([...buckets.reposted,...buckets.quoted])];
+        }
+        const added = multi ? buckets[key].length - before : entry.actions[key].new;
+        const diagKey = multi ? `${key}#${sweep}#${i}` : `${key}#${sweep}`;
+        Object.assign(followHints,res.followHints || {}); diagnostics[diagKey] = res.diagnostics;
+        await patch({buckets:{...buckets}, eligible:pool(buckets,f), followHints:{...followHints}, diagnostics:{...diagnostics}, sweepLog:clone(sweepLog),
+          status:`${tag} · ${mode}: ${buckets[key].length} total (+${added} new)${res.diagnostics?.capped ? ' (safety limit reached)' : ''}.`});
+      }
+      if (f.requireLike) await scan('liked',`${base}/likes`,'likes');
+      if (f.requireRepost || f.requireRepostOrQuote) await scan('reposted',`${base}/retweets`,'retweets');
+      if (f.requireQuote || f.requireRepostOrQuote) await scan('quoted',`${base}/quotes`,'quotes');
+      if (f.requireComment) await scan('commented',base,'replies',{postId:base.split('/').pop(),includeProbableSpam:true,preferAllReplies:true});
+      entry.status = 'complete'; await patch({sweepLog:clone(sweepLog)});
     }
-    if (f.requireComment) await scan('commented',base,'replies',{postId:base.split('/').pop(),includeProbableSpam:true,preferAllReplies:true});
-    entry.status = 'complete'; await patch({sweepLog:clone(sweepLog)});
   }
-  } catch(e) {
+    if (multi) {snapshotCombined(); await patch({sweepLog:clone(sweepLog)});}
+  } catch(err) {
     // Stop/error: the running sweep is marked interrupted; its finished scans stay listed as partial.
-    if (entry && entry.status !== 'complete') {entry.status = 'interrupted'; entry.error = e.message;}
+    if (entry && entry.status !== 'complete') {entry.status = 'interrupted'; entry.error = err.message;}
+    if (multi) snapshotCombined('interrupted', err.message);
     if (!job || job === token) await patch({sweepLog:clone(sweepLog)});
-    throw e;
+    throw err;
   }
   sweep = SWEEPS;
   // Comments-only draws: best-effort follower hints. Hints never exclude anyone; Pick still verifies.
-  if (f.requireFollow && f.requireComment && !f.requireLike && !f.requireRepostOrQuote) {
+  if (f.requireFollow && f.requireComment && !f.requireLike && !f.requireRepost && !f.requireQuote && !f.requireRepostOrQuote) {
     for (const target of pool(buckets,f).length ? hardFollows(f) : []) {
       await patch({status:`Comments-only: reading @${target}'s followers (best effort)…`});
       const res = await page(token,`https://x.com/${target}/followers`,'followers',{want:pool(buckets,f),maxIdleRounds:30,maxRounds:1500});
@@ -295,13 +407,35 @@ async function collect(token,f) {
   check(token); const eligible = pool(buckets,f);
   await patch({eligible,buckets, collectedForm:f, status:`Collection done (${SWEEPS} sweep${SWEEPS>1?'s':''} merged): ${eligible.length} unique candidates. Reading public totals for coverage…`});
   // Coverage is informational only. A failure here never discards lists or blocks Pick.
+  const need = [f.requireLike && 'likes', f.requireComment && 'replies', (f.requireRepost || f.requireRepostOrQuote) && 'reposts', (f.requireQuote || f.requireRepostOrQuote) && 'quotes'].filter(Boolean);
+  const readTotals = async (base, localBuckets) => {
+    const r = await attempt(token,base,'postCounts',{postId:base.split('/').pop(),author:postAuthor(base),need,retries:4,retryMs:1500});
+    const error = r.error ? `Could not read public totals: ${r.error}` : (!r.res?.found ? 'Original post not found on the page; public totals unavailable' : '');
+    return {r, error, report:coverageReport(localBuckets,f,r.res?.found ? r.res.counts : null,error,r.res?.reasons || {}, r.res?.attempts || 0)};
+  };
   let coverage;
-  await patch({status:'Reading the post’s public totals (likes, reposts, quotes, replies) for coverage…'});
-  const need = [f.requireLike && 'likes', f.requireComment && 'replies', ...(f.requireRepostOrQuote ? ['reposts','quotes'] : [])].filter(Boolean);
-  const r = await attempt(token,base,'postCounts',{postId:base.split('/').pop(),author:postAuthor(base),need,retries:4,retryMs:1500});
-  coverage = coverageReport(buckets,f,r.res?.found ? r.res.counts : null,
-    r.error ? `Could not read public totals: ${r.error}` : (!r.res?.found ? 'Original post not found on the page; public totals unavailable' : ''),
-    r.res?.reasons || {}, r.res?.attempts || 0);
+  if (!multi) {
+    await patch({status:'Reading the post’s public totals (likes, reposts, quotes, replies) for coverage…'});
+    coverage = (await readTotals(posts[0], buckets)).report;
+  } else {
+    const parts = [];
+    for (let i = 0; i < posts.length; i++) {
+      await patch({status:`Reading public totals for coverage (${i+1}/${posts.length})…`});
+      const read = await readTotals(posts[i], postBuckets[posts[i]]);
+      parts.push({url:posts[i], counts:read.r.res?.found ? read.r.res.counts : null, error:read.error, reasons:read.r.res?.reasons || {}, attempts:read.r.res?.attempts || 0, report:read.report});
+    }
+    const keys = ['likes','reposts','quotes','replies','repostButton'];
+    const summed = {}, reasons = {};
+    for (const k of keys) {
+      const got = parts.map(p => p.counts?.[k]).filter(c => c && c.value != null);
+      summed[k] = got.length === parts.length && parts.length
+        ? {value:got.reduce((n,c)=>n+c.value,0), approx:got.some(c=>c.approx), inferred:got.some(c=>c.inferred), source:'sum of posts'} : null;
+      if (!summed[k]) reasons[k] = parts.map(p => p.reasons[k] || p.error).filter(Boolean).join('; ') || 'a post total was unavailable';
+    }
+    const anyErr = parts.every(p => p.error) ? parts.map(p => p.error).join('; ') : '';
+    coverage = coverageReport(buckets,f,summed,anyErr,reasons,Math.max(0,...parts.map(p=>p.attempts)));
+    coverage.posts = parts.map(p => ({url:p.url, ...p.report}));
+  }
   await patch({eligible,buckets,collectedForm:f,coverage,collecting:false,
     status:`Collection done (${SWEEPS} sweep${SWEEPS>1?'s':''} merged): ${eligible.length} unique candidates. ${coverage.summary} Pick verifies all enabled rules.`});
 }
@@ -336,9 +470,9 @@ function coverageReport(buckets,f,counts,error='',reasons={},attempts=0) {
   };
   const c = counts || {};
   if (f.requireLike) row('like','Likes',len('liked'),c.likes,'likes',reasons.likes);
-  if (f.requireRepostOrQuote) {
-    row('repost','Reposts (component)',len('reposted'),c.reposts,'reposts',reasons.reposts);
-    row('quote','Quotes (component)',len('quoted'),c.quotes,'quotes',reasons.quotes);
+  if (f.requireRepost || f.requireQuote || f.requireRepostOrQuote) {
+    if (f.requireRepost || f.requireRepostOrQuote) row('repost','Reposts (component)',len('reposted'),c.reposts,'reposts',reasons.reposts);
+    if (f.requireQuote || f.requireRepostOrQuote) row('quote','Quotes (component)',len('quoted'),c.quotes,'quotes',reasons.quotes);
     // Combined only when both totals come from separately labelled Reposts and Quotes counts.
     const both = c.reposts && c.quotes ? {value:c.reposts.value + c.quotes.value, approx:c.reposts.approx || c.quotes.approx, source:'Reposts link + Quotes link'} : null;
     row('repostOrQuote','Reposts + quotes (combined)',len('repostOrQuote'),both,
@@ -348,7 +482,7 @@ function coverageReport(buckets,f,counts,error='',reasons={},attempts=0) {
   if (f.requireComment) row('comment','Replies',len('commented'),c.replies,'replies',reasons.replies);
   // Overall: union of collected handles (unique people captured) with NO denominator, plus an
   // action-count proxy = Σ collected handles ÷ Σ public totals over likes, reposts+quotes, replies.
-  const keys = [f.requireLike && 'liked', f.requireRepostOrQuote && 'repostOrQuote', f.requireComment && 'commented'].filter(Boolean);
+  const keys = [f.requireLike && 'liked', (f.requireRepost || f.requireQuote || f.requireRepostOrQuote) && 'repostOrQuote', f.requireComment && 'commented'].filter(Boolean);
   const union = new Set(keys.flatMap(k => buckets[k] || [])).size;
   const parts = rows.filter(r => ['like','repostOrQuote','comment'].includes(r.rule));
   const ready = parts.length && parts.every(r => r.total);
@@ -372,21 +506,26 @@ function coverageReport(buckets,f,counts,error='',reasons={},attempts=0) {
  * Not seen / incomplete / timed out => 'review' (never a disqualification, never "confirmed").
  */
 async function verifyFollowLive(token,candidate,targets,f) {
-  const follows = {}, author = postAuthor(f.postUrl);
+  const follows = {}, authors = [...new Set(postList(f).map(postAuthor).filter(Boolean))];
   const status = text => patch({status:`Second pass · @${candidate}: ${text}`});
-  if (author && targets.includes(author)) {
-    await status(`checking profile “Follows you” for @${author}…`);
+  const wanted = authors.filter(a => targets.includes(a));
+  if (wanted.length) {
+    await status(`checking profile “Follows you” for ${wanted.map(a=>'@'+a).join(', ')}…`);
     const p = await attempt(token,`https://x.com/${candidate}`,'profileFollow',{candidate});
-    if (p.res?.followsViewer && p.res.viewerHandle === author) {
-      follows[author] = {state:'confirmed', path:'follows-you'};
-      await status(`@${author} confirmed via profile “Follows you”.`);
-    } else await status(`profile did not confirm @${author}; checking their Following list.`);
+    for (const author of wanted) {
+      if (p.res?.followsViewer && p.res.viewerHandle === author) {
+        follows[author] = {state:'confirmed', path:'follows-you'};
+        await status(`@${author} confirmed via profile “Follows you”.`);
+      }
+    }
+    const missed = wanted.filter(a => !follows[a]);
+    if (missed.length) await status(`profile did not confirm ${missed.map(a=>'@'+a).join(', ')}; checking their Following list.`);
   }
   const unresolved = targets.filter(t => !follows[t]);
   if (unresolved.length) {
     await status(`scanning Following list for ${unresolved.map(t=>'@'+t).join(', ')}…`);
     const r = await attempt(token,`https://x.com/${candidate}/following`,'following',
-      {want:unresolved,maxIdleRounds:8,maxRounds:100,progressLabel:`Second pass · @${candidate} · following list`});
+      {want:unresolved,maxIdleRounds:12,maxRounds:800,progressLabel:`Second pass · @${candidate} · following list`});
     for (const t of unresolved) {
       if (r.res?.handles.includes(t)) follows[t] = {state:'confirmed', path:'following-list'};
       else follows[t] = {state:'review', reason: r.error ? `Following check failed: ${r.error}`
@@ -405,45 +544,73 @@ async function attempt(token,url,mode,options) {
 // A fresh list is "complete" only if it loaded rows and ended without cap/error.
 const scanComplete = r => !!(r.res && !r.res.diagnostics?.capped && (r.res.diagnostics?.rowsSeen || 0) > 0);
 function classify(h,scans) {
-  if (scans.some(r => r.res?.handles.includes(h))) return {state:'confirmed'};
+  if (scans.some(r => (r.res?.handles||[]).includes(h))) return {state:'confirmed'};
   if (scans.every(scanComplete)) return {state:'failed', reason:'Not seen in a fresh, completed list (removed or never did it)'};
   const why = scans.map(r => r.error || (r.res?.diagnostics?.capped ? 'scan safety cap' : (r.res ? 'list empty/unavailable' : ''))).filter(Boolean);
   return {state:'review', reason:`Live list incomplete: ${why.join('; ') || 'not seen'}`};
 }
 
 /*
- * Second pass: fresh grouped scans of every ACTIVE draw-time rule against just these provisional
- * winners (no collected lists, no cache). Repost OR quote; across rules AND.
+ * Second pass: fresh scans of every ACTIVE draw-time rule against these provisional winners
+ * (no collected lists, no cache). Like, comment, and the chosen repost mode are AND'd.
+ * "Repost or Quote" is confirmed if either list shows the handle.
  * Returns per handle {verdict:'verified'|'review'|'failed', rules, follows}.
  */
 async function secondPass(token,f,handles) {
-  const base = postBase(f.postUrl), out = {};
+  const posts = postList(f), out = {};
   for (const h of handles) out[h] = {rules:{}, follows:{}};
   const label = handles.map(h=>'@'+h).join(', ');
   const scan = async (url,mode,want,opts={}) => {
     await patch({status:`Second pass: live ${mode} check for ${want.map(h=>'@'+h).join(', ')}…`});
-    return attempt(token,url,mode,{want,maxIdleRounds:8,maxRounds:400,progressLabel:`Second pass · ${mode}`,...opts});
+    return attempt(token,url,mode,{want,maxIdleRounds:8,maxRounds:120,timeoutMs:VERIFY_SCAN_TIMEOUT_MS,progressLabel:`Second pass · ${mode}`,...opts});
   };
+  // A rule is met if the person did it on ANY listed post (one post = same as V1.5).
   if (f.requireLike) {
-    const r = await scan(`${base}/likes`,'likes',handles);
-    for (const h of handles) out[h].rules.like = classify(h,[r]);
+    const scans = []; let left = handles;
+    for (const base of posts) {
+      if (!left.length) break;
+      const r = await scan(`${base}/likes`,'likes',left);
+      scans.push(r); left = left.filter(h => !r.res?.handles.includes(h));
+    }
+    for (const h of handles) out[h].rules.like = classify(h,scans);
   }
+  const runList = async (key, urlOf, mode, optsOf=()=>({})) => {
+    const scans = []; let left = handles;
+    for (const base of posts) {
+      if (!left.length) break;
+      const r = await scan(urlOf(base),mode,left,optsOf(base));
+      scans.push(r); left = left.filter(h => !(r.res?.handles||[]).includes(h));
+    }
+    for (const h of handles) out[h].rules[key] = classify(h,scans);
+  };
+  if (f.requireRepost) await runList('repost', base => `${base}/retweets`, 'retweets');
+  if (f.requireQuote) await runList('quote', base => `${base}/quotes`, 'quotes');
   if (f.requireRepostOrQuote) {
-    const r = await scan(`${base}/retweets`,'retweets',handles);
-    const left = handles.filter(h => !r.res?.handles.includes(h));
-    const q = left.length ? await scan(`${base}/quotes`,'quotes',left) : null;
-    for (const h of handles) out[h].rules.repostOrQuote = classify(h,q && left.includes(h) ? [r,q] : [r]);
+    const scans = []; let left = handles;
+    for (const base of posts) {
+      if (!left.length) break;
+      const r = await scan(`${base}/retweets`,'retweets',left);
+      scans.push(r);
+      const still = left.filter(h => !(r.res?.handles||[]).includes(h));
+      if (still.length) {
+        const q = await scan(`${base}/quotes`,'quotes',still);
+        scans.push(q); left = still.filter(h => !(q.res?.handles||[]).includes(h));
+      } else left = [];
+    }
+    for (const h of handles) out[h].rules.repostOrQuote = classify(h,scans);
   }
-  if (f.requireComment) {
-    const r = await scan(base,'replies',handles,{postId:base.split('/').pop(),includeProbableSpam:true,preferAllReplies:true});
-    for (const h of handles) out[h].rules.comment = classify(h,[r]);
-  }
+  if (f.requireComment) await runList('comment', base => base, 'replies',
+    base => ({postId:base.split('/').pop(),includeProbableSpam:true,preferAllReplies:true}));
   const targets = hardFollows(f);
   for (const h of handles) {
-    const failed = Object.values(out[h].rules).some(r => r.state === 'failed');
+    const ruleStates = Object.values(out[h].rules || {});
+    const failed = ruleStates.some(r => r.state === 'failed');
     if (!failed && targets.length) out[h].follows = await verifyFollowLive(token,h,targets,f);
-    const states = [...Object.values(out[h].rules), ...Object.values(out[h].follows)].map(r => r.state);
-    out[h].verdict = failed ? 'failed' : states.every(s => s === 'confirmed') ? 'verified' : 'review';
+    const rulesConfirmed = ruleStates.every(r => r.state === 'confirmed');
+    const followStates = Object.values(out[h].follows||{}).map(r => r.state);
+    const followsConfirmed = followStates.every(s => s === 'confirmed');
+    out[h].verdict = failed ? 'failed' : (rulesConfirmed && followsConfirmed) ? 'verified' : 'review';
+    out[h].repostMode = f.repostMode;
   }
   await patch({status:`Second pass finished for ${label}.`});
   return out;
@@ -468,8 +635,11 @@ async function publishDraw(draw,extra={}) {
     winnerDetails[h] = draw.details[h];
     winnerChips[h] = actionChips(h,draw.form,draw.buckets,draw.details[h]);
   }
-  await chrome.storage.local.set({zgWinners:{winners,winnerChips,winnerDetails,seed:draw.seed,postUrl:draw.form.postUrl,
-    eligibleCount:draw.order.length,at:Date.now()}});
+  const posts = postList(draw.form);
+  const zgWinners = {winners,winnerChips,winnerDetails,seed:draw.seed,postUrl:draw.form.postUrl,
+    eligibleCount:draw.order.length,at:Date.now()};
+  if (posts.length > 1) zgWinners.postUrls = posts;
+  await chrome.storage.local.set({zgWinners});
   await patch({draw:clone(draw),winners,winnerChips,winnerDetails,seed:draw.seed,verificationLog:[...draw.log],...extra});
 }
 const reviewCount = draw => draw.slots.filter(h => h && draw.details[h]?.verdict !== 'verified').length;
@@ -503,9 +673,16 @@ async function fillSlots(token,draw) {
 
 async function pick(token,f) {
   const b = state.buckets, original = state.collectedForm;
-  if (!original || postBase(original.postUrl) !== postBase(f.postUrl)) throw Error('Collect this post first.');
-  for (const k of ['requireLike','requireComment','requireRepostOrQuote']) {
-    if (f[k] && !original[k]) throw Error('New engagement rule enabled: collect again first.');
+  if (!original || !samePosts(original,f)) throw Error(postList(f).length > 1 ? 'Collect these posts first.' : 'Collect this post first.');
+  const needList = form => ({
+    like: !!form.requireLike,
+    comment: !!form.requireComment,
+    repost: !!(form.requireRepost || form.requireRepostOrQuote),
+    quote: !!(form.requireQuote || form.requireRepostOrQuote),
+  });
+  const want = needList(f), had = needList(original);
+  for (const k of Object.keys(want)) {
+    if (want[k] && !had[k]) throw Error('New engagement rule enabled: collect again first.');
   }
   const candidates = pool(b,f); if (!candidates.length) throw Error('No stored candidates. Collect first.');
   let seed = Number(f.seedText);
@@ -634,7 +811,10 @@ async function reset() {
   if (job) throw Error('Stop the running job before Reset.');
   stopFlag = false;
   await chrome.storage.local.remove('zgWinners');
-  await patch({eligible:[],buckets:{},winners:[],winnerChips:{},winnerDetails:{},draw:null,seed:null,verificationLog:[],
+  const form = clone(state.form || {});
+  form.postUrl = postLines(form).map(u => u.trim()).find(Boolean) || form.postUrl || '';
+  delete form.postUrls;
+  await patch({form,eligible:[],buckets:{},winners:[],winnerChips:{},winnerDetails:{},draw:null,seed:null,verificationLog:[],
     diagnostics:{},followHints:{},collectedForm:null,coverage:null,sweepLog:null,ownedTabs:[],collecting:false,picking:false,verifying:null,
     status:'Reset. Collected data and winners cleared; rules kept. Ready to collect.'});
 }
@@ -654,8 +834,8 @@ function launch(kind,body) {
 
 async function start(kind,raw) {
   if (job) throw Error('Already running. Use Stop first.');
-  const f = cleanForm(raw); postBase(f.postUrl);
-  if (!f.requireLike && !f.requireComment && !f.requireRepostOrQuote) throw Error('Enable at least one engagement rule to create a candidate pool.');
+  const f = cleanForm(raw); if (!postList(f).length) throw Error('Enter a valid X post link.');
+  if (!f.requireLike && !f.requireComment && f.repostMode === 'off') throw Error('Turn on at least one of: must like, must comment, or a Repost / Quote / Repost or Quote rule.');
   if (f.requireFollow && !f.followHandles.length) throw Error('Add at least one must-follow chip.');
   await patch({form:f,collecting:kind==='START',picking:kind==='PICK',status:'Starting…',
     ...(kind==='START' ? {eligible:[],buckets:{},winners:[],winnerChips:{},winnerDetails:{},draw:null,collectedForm:f,diagnostics:{},sweepLog:null,
@@ -700,3 +880,5 @@ chrome.runtime.onMessage.addListener((msg,sender,respond) => {
 chrome.tabs.onRemoved.addListener(id => {
   job?.pending.get(id)?.reject(Error('Collection tab was closed. Saved completed pools retained.'));
 });
+
+globalThis.__zgTest = {pool, repostModeOK, engagementOK, excluded, cleanForm, postBase, postList, seededOrder, followageResults, verdictOf, classify};

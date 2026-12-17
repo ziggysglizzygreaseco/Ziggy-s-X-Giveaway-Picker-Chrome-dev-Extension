@@ -95,6 +95,7 @@ h1 {
   color: var(--muted);
   font-size: 14px;
   word-break: break-all;
+  white-space: pre-wrap;
 }
 
 .empty { color: var(--muted); margin: 0; }
