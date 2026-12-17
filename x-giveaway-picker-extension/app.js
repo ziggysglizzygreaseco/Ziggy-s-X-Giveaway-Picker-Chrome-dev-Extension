@@ -6,8 +6,17 @@
 'use strict';
 const $=id=>document.getElementById(id);
 let state={}, chips=[], excludes=[], loaded=false, busy=false, saving=Promise.resolve(), pendingSaves=0, launching=false;
-const fields={postUrl:'value',reqFollow:'checked',reqLike:'checked',reqComment:'checked',reqRepostOrQuote:'checked',winnerCount:'value',sweeps:'value',seed:'value',followHandle:'value',excludeInput:'value'};
-const mapping={reqFollow:'requireFollow',reqLike:'requireLike',reqComment:'requireComment',reqRepostOrQuote:'requireRepostOrQuote',seed:'seedText',followHandle:'followDraft',excludeInput:'excludeDraft'};
+const fields={reqFollow:'checked',reqLike:'checked',reqComment:'checked',winnerCount:'value',sweeps:'value',seed:'value',followHandle:'value',excludeInput:'value'};
+const mapping={reqFollow:'requireFollow',reqLike:'requireLike',reqComment:'requireComment',seed:'seedText',followHandle:'followDraft',excludeInput:'excludeDraft'};
+const REPOST_MODE_IDS={off:'repostModeOff',repost:'repostModeRepost',quote:'repostModeQuote',repostOrQuote:'repostModeEither'};
+function readRepostMode(){
+  for(const [mode,id] of Object.entries(REPOST_MODE_IDS)) if($(id)?.checked) return mode;
+  return 'repostOrQuote';
+}
+function paintRepostMode(mode){
+  const m=REPOST_MODE_IDS[mode]?mode:'repostOrQuote';
+  for(const [value,id] of Object.entries(REPOST_MODE_IDS)) if($(id)) $(id).checked=value===m;
+}
 const normalize=h=>h.trim().replace(/^@+/,'').toLowerCase();
 const validHandle=h=>/^[a-z0-9_]{1,15}$/.test(h);
 const isPopup=!document.body.classList.contains('full-page');
@@ -27,10 +36,59 @@ async function send(type,data={}) {
   return res;
 }
 function error(e) {$('status').textContent=e.message||String(e);}
+// Post URL lines in the form. One line is stored as postUrl only (same as V1.5).
+function readPostLines(){return [...document.querySelectorAll('#postUrlList input.post-url')].map(el=>el.value);}
+function formPostLines(f){return (Array.isArray(f?.postUrls)&&f.postUrls.length)?f.postUrls.map(u=>String(u??'')):[f?.postUrl??''];}
+function applyPostUrls(f){
+  const lines=readPostLines();
+  f.postUrl=lines.find(u=>u.trim())||lines[0]||'';
+  if(lines.length>1) f.postUrls=lines; else delete f.postUrls;
+}
+function paintPostLines(lines){
+  const box=$('postUrlList'); if(!box) return;
+  const focus=document.activeElement;
+  const focusIdx=[...box.querySelectorAll('input.post-url')].indexOf(focus);
+  const start=focus&&focus.classList.contains('post-url')?focus.selectionStart:null;
+  const end=focus&&focus.classList.contains('post-url')?focus.selectionEnd:null;
+  const vals=lines.length?lines.map(u=>String(u??'')):[''];
+  box.replaceChildren();
+  vals.forEach((val,i)=>{
+    const row=document.createElement('div'); row.className='post-row';
+    const input=document.createElement('input');
+    input.type='url'; input.className='post-url'; input.placeholder='https://x.com/…/status/…';
+    input.autocomplete='off'; input.value=val; input.disabled=busy;
+    if(i===0) input.id='postUrl';
+    input.setAttribute('aria-label', vals.length>1?`Giveaway post link ${i+1}`:'Giveaway post link');
+    input.addEventListener('input',()=>{autoFollowFromUrl();renderChips();void save();});
+    row.append(input);
+    if(vals.length>1){
+      const rm=document.createElement('button'); rm.type='button'; rm.className='quiet post-remove';
+      rm.textContent='×'; rm.disabled=busy; rm.setAttribute('aria-label',`Remove post link ${i+1}`);
+      rm.onclick=()=>{const next=readPostLines(); next.splice(i,1); paintPostLines(next.length?next:['']); autoFollowFromUrl(); renderChips(); void save();};
+      row.append(rm);
+    }
+    if(i===vals.length-1){
+      const add=document.createElement('button'); add.type='button'; add.className='quiet post-add';
+      add.textContent='+'; add.disabled=busy; add.setAttribute('aria-label','Add another post link');
+      add.onclick=()=>{const next=readPostLines(); next.push(''); paintPostLines(next); const last=box.querySelector('.post-row:last-child input.post-url'); last?.focus(); void save();};
+      row.append(add);
+    }
+    box.append(row);
+  });
+  if(focusIdx>=0){
+    const el=box.querySelectorAll('input.post-url')[Math.min(focusIdx,vals.length-1)];
+    if(el){el.focus(); if(start!=null) try{el.setSelectionRange(start,end);}catch{}}
+  }
+}
 // Snapshot of every form field in the shape the service worker expects.
 function form() {
   const f={followHandles:[...chips],excludeHandles:[...excludes]};
   for(const [id,prop] of Object.entries(fields)) f[mapping[id]||id]=$(id)[prop];
+  f.repostMode = readRepostMode();
+  f.requireRepost = f.repostMode === 'repost';
+  f.requireQuote = f.repostMode === 'quote';
+  f.requireRepostOrQuote = f.repostMode === 'repostOrQuote';
+  applyPostUrls(f);
   return f;
 }
 // Queue a SAVE_FORM so rapid edits are written in order.
@@ -53,14 +111,14 @@ function chipList(box,list,cls,onRemove) {
 }
 function renderSuggestions() {
   // ? suggestions: post author + every must-follow (eligibility followage) handle not yet excluded.
-  const author=postAuthor($('postUrl').value);
-  const list=[...new Set([author,...chips].filter(Boolean))].filter(h=>!excludes.includes(h));
+  const authors=readPostLines().map(postAuthor).filter(Boolean);
+  const list=[...new Set([...authors,...chips])].filter(h=>!excludes.includes(h));
   $('excludeSuggest').replaceChildren();
   for(const h of list) {
     const b=document.createElement('button');b.type='button';b.className='suggest';b.disabled=busy;
     const q=document.createElement('span');q.className='q';q.textContent='?';
     b.append(q,'@'+h);
-    b.title=h===author?'Post author — click to exclude':'Must-follow account — click to exclude';
+    b.title=authors.includes(h)?'Post author — click to exclude':'Must-follow account — click to exclude';
     b.setAttribute('aria-label',`Exclude @${h}?`);
     b.onclick=()=>{if(!excludes.includes(h)) excludes.push(h);renderChips();void save();};
     $('excludeSuggest').append(b);
@@ -83,10 +141,12 @@ function addTo(inputId,list) {
 const addChip=()=>addTo('followHandle',chips);
 const addExclude=()=>addTo('excludeInput',excludes);
 function autoFollowFromUrl() {
-  // Adds the post author as a must-follow chip; never removes anything.
-  const h=postAuthor($('postUrl').value);
-  if(h&&!chips.includes(h)) {chips.push(h);return true;}
-  return false;
+  // Adds each post author as a must-follow chip; never removes anything.
+  let added=false;
+  for(const h of readPostLines().map(postAuthor).filter(Boolean)) {
+    if(!chips.includes(h)) {chips.push(h);added=true;}
+  }
+  return added;
 }
 // Must-follow chips show only while Must follow is on. Also shows the one-time V0.9 bonus migration notice.
 function syncFollowUI() {
@@ -104,10 +164,17 @@ function render(s,initial=false) {
     for(const [id,prop] of Object.entries(fields)) if(f[mapping[id]||id]!=null && (initial||busy||wasBusy||document.activeElement!==$(id))) $(id)[prop]=f[mapping[id]||id];
     chips=[...(f.followHandles||[])];
     excludes=[...(f.excludeHandles||[])];
+    const focusPost=document.activeElement?.classList?.contains('post-url');
+    if(initial || busy || wasBusy || !focusPost) paintPostLines(formPostLines(f));
   }
   renderChips();
   syncFollowUI();
-  for(const id of Object.keys(fields)) $(id).disabled=busy;
+  if(initial || busy || wasBusy || document.activeElement?.name!=='repostMode') {
+    paintRepostMode(s.form?.repostMode || (s.form?.requireRepostOrQuote!==false ? 'repostOrQuote' : 'off'));
+  }
+  for(const id of Object.keys(fields)) if($(id)) $(id).disabled=busy;
+  for(const id of Object.values(REPOST_MODE_IDS)) if($(id)) $(id).disabled=busy;
+  for(const el of document.querySelectorAll('#postUrlList input.post-url, #postUrlList button')) el.disabled=busy;
   $('btnCollect').disabled=busy;
   $('btnPick').disabled=busy||!(s.eligible||[]).length;
   $('btnStop').disabled=!busy;
@@ -132,7 +199,8 @@ function render(s,initial=false) {
     li.append(a,' ',badge,' ',rd,actionChips(s.winnerChips?.[h]),...verifyFollowage(h,s));$('winnersList').append(li);
   }
   const ws=s.winners||[], ok=ws.filter(h=>s.winnerDetails?.[h]?.verdict==='verified').length;
-  $('seedUsed').textContent=`Seed used: ${s.seed??'—'} · ${ok} verified · ${ws.length-ok} need review`;
+  const posts=formPostLines(s.draw?.form||s.form||{}).map(u=>u.trim()).filter(Boolean);
+  $('seedUsed').textContent=`Seed used: ${s.seed??'—'} · ${ok} verified · ${ws.length-ok} need review`+(posts.length?`\n${posts.join('\n')}`:'');
 }
 // Coverage ESTIMATE after Collect: per-rule handles vs public action totals, plus union + action proxy.
 function renderCoverage(s) {
@@ -140,17 +208,24 @@ function renderCoverage(s) {
   const line=(t,cls='')=>{const p=document.createElement('p');p.className='cov '+cls;p.textContent=t;box.append(p);};
   if(s.collecting){line('Coverage estimate: shown after Collect finishes.');return;}
   if(!c) return;
+  const paint=block=>{
+    if(block.state==='unavailable'&&block.error) line(`Unavailable: ${block.error}. Collected lists are kept and Pick still works.`,'warn');
+    for(const r of block.rows||[]) line('• '+r.text,['mismatch','over-approx'].includes(r.flag)?'warn':'');
+    const o=block.overall;
+    if(o){
+      line(`Unique handles captured (union of enabled lists): ${o.union}. Total unique entrants is unknown.`);
+      if(o.allZero) line('Overall action-count proxy: no % — every required public total was read as 0 (this is a valid result, not a missing total).');
+      else line(o.actionProxyPct!=null?`Overall action-count proxy: ${o.approx?'≈':''}${o.actionProxyPct}% (Σ collected handles ÷ Σ public action totals — NOT a % of people; repeat replies/quotes and people doing several actions skew it).`
+        :`Overall action-count proxy: unavailable — public total missing for ${(o.missing||[]).join(', ')||'a required rule'} (see the rows above).`);
+    }
+    if(block.repostButton) line(`Repost button counter: ${block.repostButton.approx?'≈':''}${block.repostButton.value} (may or may not include quotes; not used in %).`);
+  };
   line('Coverage estimate (not exact; public totals count actions, not unique people)','cov-head');
-  if(c.state==='unavailable'&&c.error) line(`Unavailable: ${c.error}. Collected lists are kept and Pick still works.`,'warn');
-  for(const r of c.rows||[]) line('• '+r.text,['mismatch','over-approx'].includes(r.flag)?'warn':'');
-  const o=c.overall;
-  if(o){
-    line(`Unique handles captured (union of enabled lists): ${o.union}. Total unique entrants is unknown.`);
-    if(o.allZero) line('Overall action-count proxy: no % — every required public total was read as 0 (this is a valid result, not a missing total).');
-    else line(o.actionProxyPct!=null?`Overall action-count proxy: ${o.approx?'≈':''}${o.actionProxyPct}% (Σ collected handles ÷ Σ public action totals — NOT a % of people; repeat replies/quotes and people doing several actions skew it).`
-      :`Overall action-count proxy: unavailable — public total missing for ${(o.missing||[]).join(', ')||'a required rule'} (see the rows above).`);
+  if(c.posts?.length>1){
+    for(const p of c.posts){ line(`Post: ${p.url}`,'cov-head'); paint(p); }
+    line('Combined (all posts; each person is counted once in collected handles; public totals are added together)','cov-head');
   }
-  if(c.repostButton) line(`Repost button counter: ${c.repostButton.approx?'≈':''}${c.repostButton.value} (may or may not include quotes; not used in %).`);
+  paint(c);
 }
 // Persistent per-sweep breakdown (counts only), saved in zgState so it survives closing the popup.
 const ACTION_NAMES={liked:'likes',reposted:'reposts',quoted:'quotes',repostOrQuote:'repost-or-quote (combined)',commented:'replies'};
@@ -158,15 +233,29 @@ function renderSweepLog(s) {
   const box=$('sweepLog'),log=s.sweepLog;box.replaceChildren();
   if(!log||!log.entries?.length) return;
   const p=(t,cls='')=>{const e=document.createElement('p');e.className='cov '+cls;e.textContent=t;box.append(e);};
-  p(`Sweep breakdown (${log.sweeps} sweep${log.sweeps>1?'s':''} set)`,'cov-head');
-  for(const e of log.entries) {
-    const tag=e.status==='complete'?'complete':e.status==='interrupted'?`INTERRUPTED — partial${e.error?': '+e.error:''}`:'in progress — partial';
-    const acts=Object.entries(e.actions).map(([k,v])=>e.sweep===1
-      ? `${ACTION_NAMES[k]} ${v.total}`
-      : `${ACTION_NAMES[k]} +${v.new} new (now ${v.total})`).join(' · ')||'no list finished yet';
-    p(`Sweep ${e.sweep}/${log.sweeps} (${tag}): ${acts}`,e.status==='complete'?'':'warn');
-    p(e.sweep===1?`  Unique people (union of all lists): ${e.unionTotal}`
-      :`  New unique people this sweep: +${e.unionNew} (now ${e.unionTotal}). Per-list "new" counts can overlap; this line counts each person once.`);
+  const paintEntries=(entries,sweeps)=>{
+    for(const e of entries||[]) {
+      const tag=e.status==='complete'?'complete':e.status==='interrupted'?`INTERRUPTED — partial${e.error?': '+e.error:''}`:'in progress — partial';
+      const acts=Object.entries(e.actions||{}).map(([k,v])=>e.sweep===1
+        ? `${ACTION_NAMES[k]} ${v.total}`
+        : `${ACTION_NAMES[k]} +${v.new} new (now ${v.total})`).join(' · ')||'no list finished yet';
+      p(`Sweep ${e.sweep}/${sweeps} (${tag}): ${acts}`,e.status==='complete'?'':'warn');
+      p(e.sweep===1?`  Unique people (union of all lists): ${e.unionTotal}`
+        :`  New unique people this sweep: +${e.unionNew} (now ${e.unionTotal}). Per-list "new" counts can overlap; this line counts each person once.`);
+    }
+  };
+  if(log.posts?.length>1){
+    p(`Sweep breakdown (${log.sweeps} sweep${log.sweeps>1?'s':''} set) · ${log.posts.length} posts`,'cov-head');
+    for(const post of log.posts){ p(`Post: ${post.url}`,'cov-head'); paintEntries(post.entries,log.sweeps); }
+    p('Combined (all posts, each person counted once)','cov-head');
+    const ce=log.combined?.entries?.[0];
+    if(ce){
+      const acts=Object.entries(ce.actions||{}).map(([k,v])=>`${ACTION_NAMES[k]} ${v.total}`).join(' · ')||'no list finished yet';
+      p(`  ${acts} · Unique people: ${ce.unionTotal??0}`,ce.status==='complete'?'':'warn');
+    }
+  } else {
+    p(`Sweep breakdown (${log.sweeps} sweep${log.sweeps>1?'s':''} set)`,'cov-head');
+    paintEntries(log.entries,log.sweeps);
   }
 }
 // V1.4: "Verify followage" at the end of an entry that has a needs-review follow chip, plus the last results.
@@ -209,6 +298,7 @@ for(const id of Object.keys(fields)) $(id).addEventListener('input',()=>{
   if(id==='postUrl') {autoFollowFromUrl();renderChips();}
   void save();
 });
+for(const id of Object.values(REPOST_MODE_IDS)) $(id)?.addEventListener('change',()=>void save());
 // Version from manifest.json, shown in the ⚙ menu beside the picker-tab controls.
 $('version').textContent=`Version ${chrome.runtime.getManifest?.().version ?? ''}`;
 $('gear').onclick=()=>{const open=$('settings').classList.toggle('hidden')===false;$('gear').setAttribute('aria-expanded',String(open));};
@@ -245,7 +335,9 @@ function reviewText(h) {
   return `NEEDS REVIEW${items.length?': '+items.join(', '):''}`;
 }
 $('btnCopy').onclick=async()=>{
-  try {await navigator.clipboard.writeText(["Ziggy's Giveaway Picker results",state.form?.postUrl,`Seed: ${state.seed}`,
+  try {const urls=formPostLines(state.draw?.form||state.form||{}).map(u=>u.trim()).filter(Boolean);
+    const linkLines=urls.length>1?urls:[state.form?.postUrl];
+    await navigator.clipboard.writeText(["Ziggy's Giveaway Picker results",...linkLines,`Seed: ${state.seed}`,
     ...(state.winners||[]).map((h,i)=>`${i+1}. @${h} — ${reviewText(h)}`)].join('\n'));$('status').textContent='Results copied. Nothing posted.';}
   catch(e){error(e);}
 };

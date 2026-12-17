@@ -67,7 +67,10 @@ async function load() {
   if (payload.seed != null) bits.push(`Seed used: ${payload.seed}`);
   if (payload.eligibleCount != null) bits.push(`Eligible pool: ${payload.eligibleCount}`);
   $('meta').textContent = bits.join(' · ');
-  if (payload.postUrl) $('post').textContent = payload.postUrl;
+  const urls = Array.isArray(payload.postUrls) && payload.postUrls.length ? payload.postUrls
+    : (payload.postUrl ? [payload.postUrl] : []);
+  if (urls.length) $('post').textContent = urls.join('\n');
+
 }
 
 const fail = err => {

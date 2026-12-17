@@ -7,7 +7,34 @@
 (() => {
 'use strict';
 if (globalThis.__zgReader) return; globalThis.__zgReader = true;
+globalThis.__zgExpandRe = /^(show (probable|probably) spam|show additional replies|show more replies|view hidden replies|show hidden replies|show replies|show this thread|show more threads?|show \d+ more replies|show \d+ replies|view replies|\d+\s*replies?|show more)$/i;
 let aborted = false;
+// Handles and "more pages?" hints forwarded by page-hook.js (no tokens).
+const hook = {handles:new Set(), tweetAuthors:[], moreAvailable:false, hasMoreThreads:false, rateLimited:false, kinds:new Set()};
+window.addEventListener('message', ev => {
+  if (ev.source !== window) return;
+  const m = ev.data;
+  if (!m || m.source !== 'zg-page-hook') return;
+  if (m.rateLimited) hook.rateLimited = true;
+  // Overwrite (do not sticky-OR): a later GraphQL page without "more" must be able to clear these,
+  // or second-pass verification never reaches the idle stop and looks hung.
+  if ('moreAvailable' in m) hook.moreAvailable = !!m.moreAvailable;
+  if ('hasMoreThreads' in m) hook.hasMoreThreads = !!m.hasMoreThreads;
+  if (m.kind) hook.kinds.add(m.kind);
+  for (const h of m.handles || []) hook.handles.add(h);
+  if (Array.isArray(m.tweetAuthors)) hook.tweetAuthors.push(...m.tweetAuthors);
+});
+function hookHandles(mode, postId) {
+  if (['likes','retweets','following','followers'].includes(mode)) return [...hook.handles];
+  if (mode === 'quotes') {
+    const fromTweets = hook.tweetAuthors.filter(t => !postId || t.id !== String(postId)).map(t => t.h);
+    return [...new Set([...fromTweets, ...hook.handles])];
+  }
+  if (mode === 'replies') {
+    return [...new Set(hook.tweetAuthors.filter(t => !postId || t.id !== String(postId)).map(t => t.h))];
+  }
+  return [];
+}
 const sleep = ms => new Promise(r=>setTimeout(r,ms));
 const text = el => (el.innerText || el.textContent || '').replace(/\s+/g,' ').trim().toLowerCase();
 const visible = el => !!(el.getClientRects().length) && !el.closest('[aria-hidden="true"]');
@@ -15,7 +42,7 @@ function check() {if(aborted) throw Error('Stopped.');}
 async function wait(ms) {for(let n=0;n<ms;n+=100) {check();await sleep(Math.min(100,ms-n));}check();}
 function handle(a) {
   try {const u=new URL(a.getAttribute('href'),location.origin);
-    if(!['x.com','www.x.com','twitter.com','www.twitter.com'].includes(u.hostname)) return null;
+    if(!['x.com','www.x.com','mobile.x.com','twitter.com','www.twitter.com','mobile.twitter.com'].includes(u.hostname)) return null;
     const m=u.pathname.match(/^\/([a-z0-9_]{1,15})\/?$/i);
     const skip=['home','explore','search','settings','i','messages','notifications','compose','login','signup','tos','privacy','jobs','about'];
     return m && !skip.includes(m[1].toLowerCase()) ? m[1].toLowerCase():null;
@@ -50,26 +77,70 @@ function readRows(mode,postId) {
 async function allReplies(diag) {
   const root=primary();
   const control=[...root.querySelectorAll('button,[role="button"],[role="tab"]')]
-    .filter(visible).find(el=>/^(most )?relevant( replies)?$/.test(text(el)));
+    .filter(visible).find(el=>/^(most )?relevant( replies)?$/.test(text(el)) || /^(top|top replies)$/.test(text(el)));
   if(control) {check();control.click();await wait(400);}
   const choices=[...document.querySelectorAll('[role="menuitem"],[role="option"],[role="tab"],button,[role="button"]')];
-  const all=choices.filter(visible).find(el=>text(el)==='all replies' ||
-    (text(el)==='all' && !!el.closest('[role="menu"],[role="listbox"]')));
+  const all=choices.filter(visible).find(el=>{
+    const t=text(el), al=(el.getAttribute('aria-label')||'').toLowerCase();
+    return t==='all replies' || t==='latest' || t==='latest replies' ||
+      /^(all replies|alle antworten|todas las respuestas|toutes les r[ée]ponses)$/.test(t) ||
+      /all replies/.test(al) ||
+      (t==='all' && !!el.closest('[role="menu"],[role="listbox"]'));
+  });
   if(all) {check();all.click();diag.allRepliesClicked=true;await wait(500);}
 }
-function spam(diag,clicked) {
-  const controls=[...primary().querySelectorAll('button,[role="button"],a[href],span')].filter(visible);
+// V1.7: expand hidden / nested replies. "Show replies" often sits inside a tweet card,
+// so those controls are clicked on purpose. Like, repost, follow and share are never clicked.
+const EXPAND_RE = /^(show (probable|probably) spam|show additional replies|show more replies|view hidden replies|show hidden replies|show replies|show this thread|show more threads?|show \d+ more replies|show \d+ replies|view replies|\d+\s*replies?|show more)$/i;
+const ENGAGE_TESTID = /like|unlike|retweet|unretweet|repost|share|bookmark|follow|subscribe|dm|send|caret|moremenu/i;
+function isEngagementControl(el) {
+  const id=(el.getAttribute('data-testid')||'').toLowerCase();
+  if (ENGAGE_TESTID.test(id)) return true;
+  const t=text(el), al=(el.getAttribute('aria-label')||'').toLowerCase();
+  if (/^(like|liked|repost|reposted|quote|quote tweet|bookmark|bookmarked|follow|following|follow back|subscribe|share)$/.test(t)) return true;
+  if (/\b(like|repost|retweet|follow|bookmark|share)\b/.test(al) && !EXPAND_RE.test(t) && !/replies|reply|thread|spam/.test(al)) return true;
+  return false;
+}
+function expandLabel(el) {
+  const t=text(el), al=(el.getAttribute('aria-label')||'').trim();
+  return t || al.toLowerCase();
+}
+function expandHidden(diag,clicked) {
+  const root=primary();
+  const controls=[...root.querySelectorAll('button,[role="button"],a[href],span,[role="link"]')].filter(visible);
   let count=0;
   for(const el of controls) {
-    if(el.closest('article[data-testid="tweet"]')) continue;
-    if(!/^(show probable spam|show probably spam|show additional replies|show more replies|view hidden replies|show hidden replies)$/i.test(text(el))) continue;
+    if(el.closest('[data-testid="sidebarColumn"],header,nav,[data-testid="DMDrawer"]')) continue;
+    if(isEngagementControl(el)) continue;
+    const label=expandLabel(el);
+    if(!EXPAND_RE.test(label)) continue;
+    // Bare "Show more" is used in sidebars and bios; only accept it near a tweet / conversation.
+    if(/^show more$/i.test(label) && !el.closest('article[data-testid="tweet"],[aria-label*="eplies" i],[aria-label*="onversation" i],main')) continue;
     const target=el.closest('button,[role="button"],a[href]') || el;
-    if(clicked.has(target)) continue;
+    if(clicked.has(target) || isEngagementControl(target)) continue;
     check();target.click();clicked.add(target);count++;diag.spamClicks++;
-    diag.spamControlFound=true;
+    diag.spamControlFound=true;diag.expandClicks=(diag.expandClicks||0)+1;
   }
   return count;
 }
+function pageHealth() {
+  const root=primary();
+  const bodyText=text(root).slice(0,4000);
+  const rate=/rate limit|too many requests|please wait a moment|you.?re going too fast/i.test(bodyText);
+  const error=/something went wrong|try again later|this page (isn.?t|is not) available/i.test(bodyText);
+  const retry=[...root.querySelectorAll('button,[role="button"]')].filter(visible)
+    .find(el=>/^(retry|try again)$/i.test(text(el)));
+  const spinner=!!root.querySelector('[role="progressbar"],[aria-busy="true"]');
+  return {rate, error, retry, spinner};
+}
+function stallRecover(sc) {
+  const top=sc.scrollTop;
+  sc.scrollBy({top:-Math.max(200, Math.round(sc.clientHeight*0.4)), behavior:'instant'});
+  sc.scrollBy({top:Math.max(400, Math.round(sc.clientHeight*0.9)), behavior:'instant'});
+  if (Math.abs(sc.scrollTop-top)<8) sc.scrollTo({top:sc.scrollHeight, behavior:'instant'});
+}
+// Kept name: older collect calls spam(); it now expands nested replies too.
+function spam(diag,clicked) {return expandHidden(diag,clicked);}
 // The element that actually scrolls the list: the modal's scroll box, else the page itself.
 function scroller() {
   const dialog=listDialog();
@@ -97,22 +168,62 @@ const isAtBottom = sc => sc.scrollTop + sc.clientHeight >= sc.scrollHeight - 8;
  * NO_GROWTH_ROUNDS scrolls with no new accounts. At least one real scroll always happens
  * first, so a list is never judged from its top rows alone.
  */
+function resetHook() {
+  hook.handles.clear();
+  hook.tweetAuthors.length = 0;
+  hook.moreAvailable = false;
+  hook.hasMoreThreads = false;
+  hook.rateLimited = false;
+  hook.kinds.clear();
+}
 async function collect(mode,opts) {
+  resetHook();
   const all=new Set(), seen=new Set(), hints={}, clicked=new Set();
   const want=opts.want ? new Set(opts.want):null;
   const diag={spamClicks:0,spamControlFound:false,allRepliesClicked:false,capped:false,endReason:'idle',rounds:0,scrolls:0};
   if(mode==='replies' && opts.preferAllReplies) await allReplies(diag);
   // Give X up to ~10 s to render the first rows before counting idle rounds.
   for(let n=0;n<20 && !readRows(mode,opts.postId).length;n++) await wait(500);
-  let idle=0,last='',round=0,lastSeen=0,noGrowth=0,bottomSince=0;
-  const max=opts.maxRounds||1500, maxIdle=opts.maxIdleRounds||18;
+  let idle=0,last='',round=0,lastSeen=0,noGrowth=0,bottomSince=0,recovers=0,rateWaits=0,lastGrowthAt=Date.now();
+  const REPLIES_END_MS=15000; // replies: 15 s with no new names = finish with what we have
+  const max=opts.maxRounds||1800, maxIdle=opts.maxIdleRounds||18;
+  const absorbHook=()=>{
+    for(const h of hookHandles(mode,opts.postId)) {
+      seen.add(h);
+      if(!want || want.has(h)) all.add(h);
+    }
+    if(hook.rateLimited) diag.rateLimited=true;
+    if(hook.moreAvailable) diag.moreAvailable=true;
+    if(hook.hasMoreThreads) diag.hasMoreThreads=true;
+  };
+  // Clear stale GraphQL "more pages?" hints and nudge the list once more.
+  const clearMoreAndNudge = async (sc) => {
+    recovers++; diag.stallRecovers=recovers;
+    hook.moreAvailable=false; hook.hasMoreThreads=false;
+    stallRecover(sc); await wait(1500);
+  };
   for(;round<max;round++) {
     check();let clicks=0;
-    if(mode==='replies' && opts.preferAllReplies && !diag.allRepliesClicked && round<4) await allReplies(diag);
-    if(mode==='replies' && opts.includeProbableSpam) clicks=spam(diag,clicked);
+    if(mode==='replies' && opts.preferAllReplies && !diag.allRepliesClicked && round<6) await allReplies(diag);
+    if(mode==='replies' && opts.includeProbableSpam) clicks=expandHidden(diag,clicked);
+    else if(mode==='replies') clicks=expandHidden(diag,clicked);
     if(clicks) {await wait(900);
       diag.spamExpansionObserved = diag.spamExpansionObserved || [...clicked]
         .some(el=>!el.isConnected || !visible(el) || !text(el).includes('spam'));
+    }
+    const health=pageHealth();
+    if((health.rate || hook.rateLimited) && rateWaits<5) {
+      rateWaits++; hook.rateLimited=false; diag.rateLimited=true; diag.rateWaits=rateWaits;
+      const pause=Math.min(90000, 8000 * rateWaits);
+      if(health.retry && !clicked.has(health.retry)) {check();health.retry.click();clicked.add(health.retry);}
+      chrome.runtime.sendMessage({type:'PAGE_PROGRESS',jobId:opts.jobId,
+        text:`${opts.progressLabel || `Reading ${mode}`}: X asked us to wait (rate limit). Pausing ${Math.round(pause/1000)}s, then continuing…`}).catch(()=>{});
+      await wait(pause);
+      lastGrowthAt=Date.now(); // a rate-limit pause never counts toward the end-of-comments limit
+      continue;
+    }
+    if(health.error && health.retry && !clicked.has(health.retry)) {
+      check();health.retry.click();clicked.add(health.retry);diag.retries=(diag.retries||0)+1;await wait(1500);
     }
     const rows=readRows(mode,opts.postId);
     for(const {h,row} of rows) {
@@ -122,25 +233,46 @@ async function collect(mode,opts) {
       // button (the viewer's outbound relationship) as proof of following a required handle.
       if(/\bfollows you\b/i.test(text(row))) hints[h]={followsViewer:true};
     }
+    absorbHook();
     diag.rounds=round+1;
     const scrolled=diag.scrolls>0;
     if(scrolled && want?.size && [...want].every(h=>all.has(h))) {diag.endReason='targets-found';break;}
     const sc=scroller();
-    const signature=`${seen.size}:${sc.scrollHeight}:${Math.round(sc.scrollTop)}`;
-    idle=signature===last && !clicks ? idle+1:0;last=signature;
+    const signature=`${seen.size}:${sc.scrollHeight}:${Math.round(sc.scrollTop)}:${all.size}`;
+    // A stuck aria-busy/spinner must not block idle forever (common late in Pick's live re-check).
+    const spinnerBlocksIdle = health.spinner && idle < maxIdle * 2;
+    idle=signature===last && !clicks && !spinnerBlocksIdle ? idle+1:0;last=signature;
     if(round%3===0) chrome.runtime.sendMessage({type:'PAGE_PROGRESS',jobId:opts.jobId,
-      text:`${opts.progressLabel || `Reading ${mode}`}: ${want ? `${all.size}/${want.size} required found · ${seen.size} rows` : `${all.size} accounts`} · round ${round+1}${mode==='replies' ? ` · spam controls clicked ${diag.spamClicks}`:''}`}).catch(()=>{});
-    if(scrolled && idle>=maxIdle) break;
-    // Collection only: finish promptly at the end of the list instead of idling.
+      text:`${opts.progressLabel || `Reading ${mode}`}: ${want ? `${all.size}/${want.size} required found · ${seen.size} rows` : `${all.size} accounts`} · round ${round+1}${mode==='replies' ? ` · reply/spam expands ${diag.spamClicks||0}`:''}${diag.rateLimited?' · waited for a rate limit':''}`}).catch(()=>{});
+    const more=hook.moreAvailable || hook.hasMoreThreads;
+    // Idle stop: GraphQL "more" hints can linger after the visible list is done. Nudge a couple of
+    // times, then finish — otherwise Pick's second pass never ends (the V1.7 hang).
+    if(scrolled && idle>=maxIdle) {
+      if(more && recovers<3) {
+        await clearMoreAndNudge(sc); idle=0; noGrowth=0; continue;
+      }
+      diag.endReason='idle'; break;
+    }
+    // Finish promptly when the list stops growing (collection AND live verification).
     let bottom=false;
+    const grew=seen.size>lastSeen || all.size>lastSeen || clicks>0;
+    lastSeen=Math.max(seen.size, all.size);
+    bottom=isAtBottom(sc);
+    noGrowth=grew || health.spinner ? 0 : noGrowth+1;
+    if(grew) lastGrowthAt=Date.now();
+    diag.noGrowthRounds=noGrowth;
     if(!want) {
-      const grew=seen.size>lastSeen || clicks>0;lastSeen=seen.size;
-      bottom=isAtBottom(sc);
-      noGrowth=grew ? 0 : noGrowth+1;
-      diag.noGrowthRounds=noGrowth; // independent of height/position jiggle
+      if(mode==='replies' && scrolled && Date.now()-lastGrowthAt>=REPLIES_END_MS) {diag.endReason='replies-no-new-names-15s';break;}
       bottomSince=grew || !bottom ? 0 : (bottomSince || Date.now());
-      if(scrolled && bottomSince && Date.now()-bottomSince>=BOTTOM_SETTLE_MS) {diag.endReason='bottom-reached';break;}
-      if(scrolled && noGrowth>=NO_GROWTH_ROUNDS) {diag.endReason='no-new-rows';break;}
+      if(scrolled && !more && bottomSince && Date.now()-bottomSince>=BOTTOM_SETTLE_MS) {diag.endReason='bottom-reached';break;}
+    } else {
+      bottomSince=0;
+    }
+    if(scrolled && noGrowth>=NO_GROWTH_ROUNDS) {
+      if(more && recovers<4) {
+        await clearMoreAndNudge(sc); noGrowth=Math.max(0,NO_GROWTH_ROUNDS-4); continue;
+      }
+      diag.endReason=more ? 'no-new-rows-after-retries' : 'no-new-rows'; break;
     }
     scrollOnce(sc,rows);diag.scrolls++;
     await wait(bottom ? 500 : 1000); // poll faster while settling at the bottom
