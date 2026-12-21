@@ -41,6 +41,9 @@ This version is about a more reliable Collect, plus a plain-English choice for c
 - **Pick hang fixed:** live re-checks during Pick no longer stall forever when X's "more pages" hints linger after the visible list is done. Verification scans finish after idle / no-growth with a few nudges, and each live list check has a 3-minute ceiling.
 - **Three entry modes:** **Repost**, **Quote**, and **Repost or Quote** (default; same as the old combined rule). Comment is no longer mixed into an any-one / every-one group with them.
 
+## V1.9
+- **Reset clears the seed:** after a draw, Pick writes the seed that was used into the Seed number box. Reset now blanks that box (and the saved seed) so the next Pick generates a new seed unless you type one. Other giveaway rules stay as they were.
+
 ## Limits
 - X controls what it shows. Lists can load slowly, be hidden, or be incomplete, and page layouts change.
 - Comment checks can count replies anywhere in the conversation, including nested replies, not only direct replies.
