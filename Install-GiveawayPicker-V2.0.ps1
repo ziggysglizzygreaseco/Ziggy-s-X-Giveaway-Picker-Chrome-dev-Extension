@@ -1062,27 +1062,41 @@ function Get-ChromeAutomationRoot {
 function Open-ChromeExtensionsPage {
     param([string]$ChromePath, [string]$ProfileDirectory)
     $chromeProcs = @(Get-Process -Name 'chrome' -ErrorAction SilentlyContinue)
+    $chromeWindows = [GiveawayChromeUi]::ChromeBrowserWindows()
     Write-Log ("Chrome process count before open: {0}" -f $chromeProcs.Count)
+    Write-Log ("Visible Chrome window count before open: {0}" -f $chromeWindows.Count)
     Write-Log 'Chrome will stay open. This script does not close or kill Chrome.'
 
-    $root = Find-OpenExtensionsPage -SwitchToTab
+    $root = $null
+    if ($chromeWindows.Count -gt 0) {
+        $root = Find-OpenExtensionsPage -SwitchToTab
+    }
     if ($root) {
         Write-Log 'chrome://extensions was already open. Switched to that tab.'
         return $root
     }
     Write-Log 'chrome://extensions was not already open. The script will open it once.'
 
-    if ($chromeProcs.Count -eq 0) {
-        Write-Log ("Chrome is not running. Starting it once on profile {0}." -f $ProfileDirectory)
-        Start-ChromeExtensionsUrl -ChromePath $ChromePath -ProfileDirectory $ProfileDirectory
-    } else {
-        Write-Log ("Chrome is already running. Opening chrome://extensions once in an existing window on profile {0}." -f $ProfileDirectory)
+    if ($chromeWindows.Count -gt 0) {
+        Write-Log ("A Chrome window is open. Opening chrome://extensions once in an existing window on profile {0}." -f $ProfileDirectory)
         $hwnd = [GiveawayChromeUi]::FindExistingChromeWindow()
         if ($hwnd -eq [IntPtr]::Zero) {
             Start-Sleep -Seconds 1
             $hwnd = [GiveawayChromeUi]::FindExistingChromeWindow()
         }
-        Open-ExtensionsFromAddressBar -Hwnd $hwnd
+        if ($hwnd -eq [IntPtr]::Zero) {
+            Write-Log 'The Chrome window disappeared before chrome://extensions could be opened. Starting Chrome once so a window opens.'
+            Start-ChromeExtensionsUrl -ChromePath $ChromePath -ProfileDirectory $ProfileDirectory
+        } else {
+            Open-ExtensionsFromAddressBar -Hwnd $hwnd
+        }
+    } else {
+        if ($chromeProcs.Count -gt 0) {
+            Write-Log ("Chrome processes are running, but no Chrome window is open. Starting Chrome once so a window opens on chrome://extensions for profile {0}." -f $ProfileDirectory)
+        } else {
+            Write-Log ("Chrome is not running. Starting it once on profile {0}." -f $ProfileDirectory)
+        }
+        Start-ChromeExtensionsUrl -ChromePath $ChromePath -ProfileDirectory $ProfileDirectory
     }
 
     Write-Log 'Waiting until Developer mode or Load unpacked is visible.'
