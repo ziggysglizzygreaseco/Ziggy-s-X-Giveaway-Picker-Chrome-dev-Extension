@@ -813,16 +813,67 @@ public static class GiveawayChromeUi
     public static IntPtr FindChromeWindow()
     {
         IntPtr best = IntPtr.Zero;
-        foreach (IntPtr hWnd in TopWindows())
+        foreach (IntPtr hWnd in ChromeBrowserWindows())
         {
-            if (WindowClass(hWnd) != "Chrome_WidgetWin_1") continue;
-            string title = WindowTitle(hWnd);
-            if (title.IndexOf("Chrome", StringComparison.OrdinalIgnoreCase) < 0 &&
-                title.IndexOf("Extensions", StringComparison.OrdinalIgnoreCase) < 0) continue;
             best = hWnd;
-            if (title.IndexOf("Extensions", StringComparison.OrdinalIgnoreCase) >= 0) return hWnd;
+            if (WindowTitle(hWnd).IndexOf("Extensions", StringComparison.OrdinalIgnoreCase) >= 0) return hWnd;
         }
         return best;
+    }
+
+    public static bool IsChromeBrowserWindow(IntPtr hWnd)
+    {
+        if (hWnd == IntPtr.Zero) return false;
+        if (WindowClass(hWnd) != "Chrome_WidgetWin_1") return false;
+        string title = WindowTitle(hWnd);
+        if (string.IsNullOrWhiteSpace(title)) return false;
+        if (string.Equals(title, "Restore pages?", StringComparison.OrdinalIgnoreCase)) return false;
+        if (title.IndexOf("Google Chrome", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+        if (title.IndexOf("Extensions", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+        return false;
+    }
+
+    public static List<IntPtr> ChromeBrowserWindows()
+    {
+        List<IntPtr> list = new List<IntPtr>();
+        foreach (IntPtr hWnd in TopWindows())
+        {
+            if (IsChromeBrowserWindow(hWnd)) list.Add(hWnd);
+        }
+        return list;
+    }
+
+    public static bool HasTabByName(AutomationElement root, string name)
+    {
+        if (root == null || string.IsNullOrEmpty(name)) return false;
+        foreach (AutomationElement item in Descendants(root))
+        {
+            if (SafeType(item) != ControlType.TabItem) continue;
+            if (SafeName(item).IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+        }
+        return false;
+    }
+
+    public static bool SelectTabByName(AutomationElement root, string name)
+    {
+        if (root == null || string.IsNullOrEmpty(name)) return false;
+        foreach (AutomationElement item in Descendants(root))
+        {
+            if (SafeType(item) != ControlType.TabItem) continue;
+            if (SafeName(item).IndexOf(name, StringComparison.OrdinalIgnoreCase) < 0) continue;
+            try
+            {
+                object pattern;
+                if (item.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pattern))
+                {
+                    ((SelectionItemPattern)pattern).Select();
+                    return true;
+                }
+            }
+            catch { }
+            if (Invoke(item)) return true;
+        }
+        return false;
     }
 
     public static string[] DescribeWindows()
@@ -936,7 +987,115 @@ function Wait-Until {
     return $null
 }
 
+
+function Test-ExtensionsPageReady {
+    param($Root)
+    if ($null -eq $Root) { return $false }
+    return (
+        [GiveawayChromeUi]::TreeContains($Root, 'Developer mode') -or
+        [GiveawayChromeUi]::TreeContains($Root, 'Load unpacked')
+    )
+}
+
+function Find-OpenExtensionsPage {
+    param([switch]$SwitchToTab)
+    foreach ($hwnd in [GiveawayChromeUi]::ChromeBrowserWindows()) {
+        [GiveawayChromeUi]::ActivateChromeAccessibility($hwnd)
+        $root = [GiveawayChromeUi]::FromHandle($hwnd)
+        if ($null -eq $root) { continue }
+        $title = [GiveawayChromeUi]::WindowTitle($hwnd)
+        $hasTab = [GiveawayChromeUi]::HasTabByName($root, 'Extensions')
+        $titleIsExtensions = ($title.IndexOf('Extensions', [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
+        if ($SwitchToTab -and ($hasTab -or $titleIsExtensions) -and -not (Test-ExtensionsPageReady $root)) {
+            Write-Log ("Switching to an existing Extensions tab in window '{0}'." -f $title)
+            [GiveawayChromeUi]::FocusWindow($hwnd)
+            if ($hasTab) { [void][GiveawayChromeUi]::SelectTabByName($root, 'Extensions') }
+            Start-Sleep -Milliseconds 400
+            [GiveawayChromeUi]::ActivateChromeAccessibility($hwnd)
+            $root = [GiveawayChromeUi]::FromHandle($hwnd)
+        }
+        if (Test-ExtensionsPageReady $root) {
+            [GiveawayChromeUi]::FocusWindow($hwnd)
+            return $root
+        }
+    }
+    return $null
+}
+
+function Wait-ForExtensionsPage {
+    param([int]$TimeoutSeconds = 20, [switch]$SwitchToTab)
+    return (Wait-Until -TimeoutSeconds $TimeoutSeconds -Condition {
+        Find-OpenExtensionsPage -SwitchToTab:$SwitchToTab
+    })
+}
+
+function Find-AddressBar {
+    param($Root)
+    if ($null -eq $Root) { return $null }
+    foreach ($item in [GiveawayChromeUi]::Descendants($Root)) {
+        $name = [GiveawayChromeUi]::SafeName($item)
+        $id = [GiveawayChromeUi]::SafeId($item)
+        if ($id -eq 'view_1012') { return $item }
+        if ($name -eq 'Address and search bar') { return $item }
+    }
+    return $null
+}
+
+function Open-ExtensionsFromAddressBar {
+    param([IntPtr]$Hwnd)
+    if ($Hwnd -eq [IntPtr]::Zero) { return }
+    Write-Log ("Opening chrome://extensions from the address bar of '{0}'." -f [GiveawayChromeUi]::WindowTitle($Hwnd))
+    [GiveawayChromeUi]::ActivateChromeAccessibility($Hwnd)
+    [GiveawayChromeUi]::FocusWindow($Hwnd)
+    Start-Sleep -Milliseconds 300
+    $root = [GiveawayChromeUi]::FromHandle($Hwnd)
+    $bar = Find-AddressBar $root
+    $typed = $false
+    if ($bar -and [GiveawayChromeUi]::SetValue($bar, 'chrome://extensions')) {
+        $typed = $true
+        Write-Log 'Set the address bar to chrome://extensions.'
+    }
+    if (-not $typed) {
+        [GiveawayChromeUi]::SendKeysToForeground('^l')
+        Start-Sleep -Milliseconds 200
+        [GiveawayChromeUi]::SendKeysToForeground('chrome://extensions')
+    }
+    Start-Sleep -Milliseconds 200
+    [GiveawayChromeUi]::SendKeysToForeground('{ENTER}')
+}
+
+function Start-ChromeExtensionsUrl {
+    param(
+        [string]$ChromePath,
+        [string]$ProfileDirectory,
+        [switch]$NewWindow,
+        [switch]$StartBrowser
+    )
+    $chromeArgs = @(
+        "--profile-directory=$ProfileDirectory",
+        'chrome://extensions'
+    )
+    if ($StartBrowser) {
+        $chromeArgs = @(
+            '--force-renderer-accessibility',
+            "--profile-directory=$ProfileDirectory",
+            '--no-first-run',
+            'chrome://extensions'
+        )
+    } elseif ($NewWindow) {
+        $chromeArgs = @(
+            "--profile-directory=$ProfileDirectory",
+            '--new-window',
+            'chrome://extensions'
+        )
+    }
+    Write-Log ("Starting Chrome with: {0}" -f ($chromeArgs -join ' '))
+    Start-Process -FilePath $ChromePath -ArgumentList $chromeArgs | Out-Null
+}
+
 function Get-ChromeAutomationRoot {
+    $ready = Find-OpenExtensionsPage -SwitchToTab
+    if ($ready) { return $ready }
     $hwnd = [GiveawayChromeUi]::FindChromeWindow()
     if ($hwnd -eq [IntPtr]::Zero) { return $null }
     [GiveawayChromeUi]::ActivateChromeAccessibility($hwnd)
@@ -951,63 +1110,57 @@ function Open-ChromeExtensionsPage {
     Write-Log ("Chrome process count before open: {0}" -f $chromeProcs.Count)
     Write-Log 'Chrome will stay open. This script does not close or kill Chrome.'
 
+    $root = Find-OpenExtensionsPage -SwitchToTab
+    if ($root) {
+        Write-Log 'chrome://extensions was already open. Switched to that tab.'
+        return $root
+    }
+    Write-Log 'chrome://extensions was not already open. The script will open it.'
+
     if ($chromeProcs.Count -eq 0) {
         Write-Log ("Chrome is not running. Starting it on profile {0}." -f $ProfileDirectory)
-        Start-Process -FilePath $ChromePath -ArgumentList @(
-            '--force-renderer-accessibility',
-            "--profile-directory=$ProfileDirectory",
-            '--no-first-run',
-            'chrome://extensions'
-        ) | Out-Null
+        Start-ChromeExtensionsUrl -ChromePath $ChromePath -ProfileDirectory $ProfileDirectory -StartBrowser
     } else {
         Write-Log ("Chrome is already running. Opening chrome://extensions on profile {0} without closing Chrome." -f $ProfileDirectory)
-        Start-Process -FilePath $ChromePath -ArgumentList @(
-            "--profile-directory=$ProfileDirectory",
-            'chrome://extensions'
-        ) | Out-Null
+        Start-ChromeExtensionsUrl -ChromePath $ChromePath -ProfileDirectory $ProfileDirectory
     }
 
-    $root = Wait-Until -TimeoutSeconds 25 -Condition {
-        $candidate = Get-ChromeAutomationRoot
-        if ($null -eq $candidate) { return $null }
-        if ([GiveawayChromeUi]::TreeContains($candidate, 'Developer mode') -or
-            [GiveawayChromeUi]::TreeContains($candidate, 'Load unpacked') -or
-            [GiveawayChromeUi]::TreeContains($candidate, 'Extensions')) {
-            return $candidate
-        }
-        return $null
+    Write-Log 'Waiting until Developer mode or Load unpacked is visible.'
+    $root = Wait-ForExtensionsPage -TimeoutSeconds 25 -SwitchToTab
+    if ($root) {
+        Write-ControlSnapshot -Root $root -Reason 'after opening chrome://extensions'
+        return $root
     }
 
-    if (-not $root) {
-        Write-Log 'Extensions controls were not visible yet. Trying the address bar.' 'WARN'
-        Write-WindowSnapshot 'before address-bar fallback'
-        $hwnd = [GiveawayChromeUi]::FindChromeWindow()
-        if ($hwnd -ne [IntPtr]::Zero) {
-            [GiveawayChromeUi]::ActivateChromeAccessibility($hwnd)
-            [GiveawayChromeUi]::FocusWindow($hwnd)
-            Start-Sleep -Milliseconds 300
-            [GiveawayChromeUi]::SendKeysToForeground('^l')
-            Start-Sleep -Milliseconds 200
-            [GiveawayChromeUi]::SendKeysToForeground('chrome://extensions{ENTER}')
-            Start-Sleep -Seconds 2
-        }
-        $root = Wait-Until -TimeoutSeconds 15 -Condition {
-            $candidate = Get-ChromeAutomationRoot
-            if ($null -eq $candidate) { return $null }
-            if ([GiveawayChromeUi]::TreeContains($candidate, 'Developer mode') -or
-                [GiveawayChromeUi]::TreeContains($candidate, 'Load unpacked') -or
-                [GiveawayChromeUi]::TreeContains($candidate, 'Extensions')) {
-                return $candidate
-            }
-            return $null
+    Write-Log 'chrome://extensions was still not visible. Opening it in a new Chrome window.' 'WARN'
+    Write-WindowSnapshot 'before new-window fallback'
+    Start-ChromeExtensionsUrl -ChromePath $ChromePath -ProfileDirectory $ProfileDirectory -NewWindow
+    $root = Wait-ForExtensionsPage -TimeoutSeconds 15 -SwitchToTab
+    if ($root) {
+        Write-ControlSnapshot -Root $root -Reason 'after opening chrome://extensions in a new window'
+        return $root
+    }
+
+    Write-Log 'Extensions controls were not visible yet. Trying the address bar.' 'WARN'
+    Write-WindowSnapshot 'before address-bar fallback'
+    $tried = @{}
+    foreach ($hwnd in [GiveawayChromeUi]::ChromeBrowserWindows()) {
+        $key = $hwnd.ToString()
+        if ($tried.ContainsKey($key)) { continue }
+        $tried[$key] = $true
+        Open-ExtensionsFromAddressBar -Hwnd $hwnd
+        $root = Wait-ForExtensionsPage -TimeoutSeconds 12 -SwitchToTab
+        if ($root) {
+            Write-ControlSnapshot -Root $root -Reason 'after address-bar chrome://extensions'
+            return $root
         }
     }
 
-    $root = Get-ChromeAutomationRoot
+    $root = Find-OpenExtensionsPage -SwitchToTab
     Write-ControlSnapshot -Root $root -Reason 'after opening chrome://extensions'
-    if (-not $root) { throw 'Chrome window was not found after opening chrome://extensions.' }
-    if (-not ([GiveawayChromeUi]::TreeContains($root, 'Developer mode') -or [GiveawayChromeUi]::TreeContains($root, 'Load unpacked'))) {
-        throw 'chrome://extensions opened, but Developer mode and Load unpacked were not visible to UI Automation.'
+    if (-not $root) {
+        Write-WindowSnapshot 'extensions page not visible'
+        throw 'chrome://extensions did not become visible. Developer mode and Load unpacked were not found.'
     }
     return $root
 }
