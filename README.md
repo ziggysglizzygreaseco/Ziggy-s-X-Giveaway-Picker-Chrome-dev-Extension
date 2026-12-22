@@ -6,12 +6,22 @@ Made by @ZiggysGlizzy on X — https://x.com/ZiggysGlizzy
 A Chrome extension that picks random winners for a giveaway post on X, using your own logged-in X session.
 
 ## Install
-1. Unzip this file, or drag the whole `ziggy-giveaway-picker-V2.0` folder out of the zip.
-2. Open `chrome://extensions` and turn on **Developer mode**.
-3. Click **Load unpacked** and choose the `x-giveaway-picker-extension` folder inside that outer folder (not the zip or the outer folder).
-4. Stay logged into X in the same Chrome profile.
 
-`Install-GiveawayPicker-V2.0.ps1` and `Install-GiveawayPicker-V2.0.cmd` are auto-installers. Run either one from the dragged-out folder. Each finds `x-giveaway-picker-extension` next to the script.
+Drag the whole `ziggy-giveaway-picker-V2.0` folder out of the zip. You do not need to extract files one at a time. After that folder is out, Chrome loads the `x-giveaway-picker-extension` folder inside it.
+
+You can install by hand. The auto-installers are optional.
+
+### Load unpacked by hand
+
+1. Open `chrome://extensions` and turn on **Developer mode**.
+2. Click **Load unpacked** and choose the `x-giveaway-picker-extension` folder inside the dragged-out `ziggy-giveaway-picker-V2.0` folder. Do not choose the zip or the outer folder.
+3. Stay logged into X in the same Chrome profile.
+
+### Optional auto-installers
+
+`Install-GiveawayPicker-V2.0.ps1` and `Install-GiveawayPicker-V2.0.cmd` are optional auto-installers. A person who does not trust them can skip them and load `x-giveaway-picker-extension` by hand with the steps above.
+
+If you do use an installer, run it from the dragged-out `ziggy-giveaway-picker-V2.0` folder. Each installer finds `x-giveaway-picker-extension` next to the script.
 
 PowerShell:
 

@@ -9,11 +9,13 @@ After that folder is out, this is what is inside it:
 - `Install-GiveawayPicker-V2.0.cmd` — Command Prompt auto-installer
 - `readme.md` — this file
 
-## Auto-installers
+## Optional auto-installers
 
-`Install-GiveawayPicker-V2.0.ps1` and `Install-GiveawayPicker-V2.0.cmd` are auto-installers. Each one replaces an older unpacked Ziggy's Giveaway Picker, turns Developer mode on if needed, loads V2.0, and turns on only that extension. Chrome stays open. Leave the mouse and keyboard alone while an installer runs.
+`Install-GiveawayPicker-V2.0.ps1` and `Install-GiveawayPicker-V2.0.cmd` are optional auto-installers. A person who does not trust them can skip them and load `x-giveaway-picker-extension` by hand with the steps below.
 
-Run an installer from the dragged-out `ziggy-giveaway-picker-V2.0` folder. It finds `x-giveaway-picker-extension` next to the script. Downloads is not required.
+Each installer replaces an older unpacked Ziggy's Giveaway Picker, turns Developer mode on if needed, loads V2.0, and turns on only that extension. Chrome stays open. Leave the mouse and keyboard alone while an installer runs.
+
+If you do use an installer, run it from the dragged-out `ziggy-giveaway-picker-V2.0` folder. It finds `x-giveaway-picker-extension` next to the script. Downloads is not required.
 
 ### PowerShell auto-installer
 
