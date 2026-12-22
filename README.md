@@ -44,6 +44,13 @@ This version is about a more reliable Collect, plus a plain-English choice for c
 ## V1.9
 - **Reset clears the seed:** after a draw, Pick writes the seed that was used into the Seed number box. Reset now blanks that box (and the saved seed) so the next Pick generates a new seed unless you type one. Other giveaway rules stay as they were.
 
+## V1.10
+- **Winner chips link to the action:** on the winners tab, Liked, Commented, Reposted, Quoted, Reposted or Quoted, and similar chips open where that person did it. A Liked chip opens the post’s likes, scrolls to their like, and highlights it.
+- **Hover screenshots:** those chips show a cropped screenshot of that post or area only while you hover. Clicking the chip still opens the link.
+- **Screenshot cache:** shots are kept only for the last three giveaways whose winners were picked. Redraws stay on the same giveaway. After three later giveaways, the oldest giveaway’s shots are deleted.
+- **Clean winners card:** redraw history is not shown under the chips and winners area, so that card can be screenshotted.
+- **Copy / Download:** buttons on the winners tab make a polished image of the winner area, sized for posting on X.
+
 ## Limits
 - X controls what it shows. Lists can load slowly, be hidden, or be incomplete, and page layouts change.
 - Comment checks can count replies anywhere in the conversation, including nested replies, not only direct replies.
