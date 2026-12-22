@@ -771,6 +771,9 @@ async function captureChipShot(token, chip, f) {
     }
     if (!found?.ok || !found.found) return {href: found?.href || url, shot:null};
     await delay(200);
+    // Keep the find/re-verify glow on the live page, but drop it before the hover screenshot.
+    await chrome.tabs.sendMessage(tab.id, {type:'CLEAR_PROOF_HIGHLIGHT'}).catch(() => {});
+    await delay(80);
     // captureVisibleTab screenshots the active tab of the window, and Chrome rejects it
     // unless the extension has <all_urls> (host access to x.com alone is not enough).
     await chrome.tabs.update(tab.id, {active:true});

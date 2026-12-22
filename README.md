@@ -60,6 +60,7 @@ This version is about a more reliable Collect, plus a plain-English choice for c
 ## V2.0
 - **Hover screenshots actually capture:** Chrome blocked `captureVisibleTab` unless the extension had `<all_urls>` (X host access alone was not enough), so every chip hover said capture failed. V2.0 adds that permission so the cropped proof shot can be taken. After loading this version, approve the new permission if Chrome asks. Later versions stay on 2.x.
 - Green-chip links, red-chip re-check, Pick finish, and the chip-clipping fix stay as in V1.11.
+- **Hover screenshots have no glow:** the cropped hover image is taken after the proof highlight is cleared. Finding a proof and re-verifying an action still glow on the X page.
 
 ## Limits
 - X controls what it shows. Lists can load slowly, be hidden, or be incomplete, and page layouts change.

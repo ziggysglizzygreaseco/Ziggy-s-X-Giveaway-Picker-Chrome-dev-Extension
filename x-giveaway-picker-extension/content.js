@@ -492,6 +492,9 @@ function highlightProof(el) {
   document.querySelectorAll('.' + PROOF_HIGHLIGHT).forEach(n => n.classList.remove(PROOF_HIGHLIGHT));
   el.classList.add(PROOF_HIGHLIGHT);
 }
+function clearProofHighlight() {
+  document.querySelectorAll('.' + PROOF_HIGHLIGHT).forEach(n => n.classList.remove(PROOF_HIGHLIGHT));
+}
 function tweetHref(article, handle) {
   const stamp = [...(article.querySelectorAll('a[href*="/status/"]'))].find(a => a.querySelector('time'));
   if (!stamp) return null;
@@ -604,6 +607,7 @@ chrome.runtime.onMessage.addListener((msg,sender,reply)=>{
     findProof(msg.options||{}).then(reply, e => reply({ok:false, error:e.message}));
     return true;
   }
+  if(msg?.type==='CLEAR_PROOF_HIGHLIGHT') {clearProofHighlight(); reply({ok:true}); return;}
   if(msg?.type==='COLLECT_PAGE') {aborted=false;
     reply({ok:true,started:true});
     const finish = result => chrome.runtime.sendMessage({type:'PAGE_RESULT',jobId:msg.options?.jobId,result}).catch(()=>{});
