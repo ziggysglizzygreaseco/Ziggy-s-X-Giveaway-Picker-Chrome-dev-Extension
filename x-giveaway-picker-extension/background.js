@@ -270,34 +270,62 @@ function engagementOK(h,f,b) {
 /*
  * Winner chips. Active draw rules show their LIVE second-pass result; scraped buckets for
  * rules that were not active still show the collected green/red chip (V0.9 behavior).
- * review chips carry an href so the UI can render a clickable "needs review" link.
+ * V1.10: engagement chips link to where that person did the action. Likes open the post's
+ * likes list with a highlight hash so content.js can scroll to their row.
  */
 const RULE_LABELS = {like:'liked', comment:'commented', repost:'reposted', quote:'quoted', repostOrQuote:'reposted or quoted'};
-function actionChips(h,f,b,detail) {
+const PROOF_CACHE_LIMIT = 3;
+const proofHash = (kind, h) => `#zg-proof=${encodeURIComponent(`${kind}:${h}`)}`;
+function listHref(base, kind, h) {
+  if (!base) return null;
+  if (kind === 'like') return `${base}/likes${proofHash('like', h)}`;
+  if (kind === 'repost') return `${base}/retweets${proofHash('repost', h)}`;
+  if (kind === 'quote') return `${base}/quotes${proofHash('quote', h)}`;
+  if (kind === 'comment') return `${base}${proofHash('comment', h)}`;
+  if (kind === 'repostOrQuote') return `${base}/retweets${proofHash('repostOrQuote', h)}`;
+  return base;
+}
+function chipProof(h, kind, f, proofs) {
+  const rec = proofs?.[h]?.[kind];
+  if (rec?.href) return rec.href.includes('#') ? rec.href : rec.href + (kind === 'quote' || kind === 'comment' ? '' : proofHash(kind, h));
+  const posts = postList(f);
+  const base = rec?.post || posts[0] || tryPostBase(f.postUrl);
+  if (kind === 'repostOrQuote') {
+    if (proofs?.[h]?.quote) return chipProof(h, 'quote', f, proofs);
+    if (proofs?.[h]?.repost) return chipProof(h, 'repost', f, proofs);
+  }
+  return listHref(base, kind === 'repostOrQuote' && (f.repostMode === 'quote' || f.requireQuote) ? 'quote' : kind, h);
+}
+function actionChips(h,f,b,detail,proofs) {
   const chips = [], base = (postList(f)[0] || tryPostBase(f.postUrl)), rules = detail?.rules || {};
+  const add = (chip, kind) => {
+    if (kind) { chip.proof = kind; chip.handle = h; chip.href = chip.href || chipProof(h, kind, f, proofs); }
+    chips.push(chip);
+  };
   for (const [t,r] of Object.entries(detail?.follows || {})) {
-    if (r.state === 'confirmed') chips.push({label:`follows @${t} · ${r.path.replaceAll('-',' ')}`, ok:true});
+    if (r.state === 'confirmed') add({label:`follows @${t} · ${r.path.replaceAll('-',' ')}`, ok:true, href:`https://x.com/${h}${proofHash('follow', h)}`, follow:t, proof:'follow', handle:h, shotKind:`follow:${t}`});
     // V1.4 Verify followage: viewer is @t and the profile clearly has no "Follows you" tag. Red, never auto-removed.
     else if (r.state === 'notFollowing') chips.push({label:`not following @${t} (no Follows you tag)`, ok:false, href:`https://x.com/${t}`, title:r.reason, follow:t});
     else chips.push({label:`needs review on following @${t}`, review:true, href:`https://x.com/${t}`, title:r.reason, follow:t});
   }
   const ruleChip = (key,url) => {
     const r = rules[key];
-    if (r.state === 'confirmed') chips.push({label:`${RULE_LABELS[key]} · live`, ok:true});
-    else if (r.state === 'review') chips.push({label:`needs review: ${RULE_LABELS[key]}`, review:true, href:url, title:r.reason});
-    else chips.push({label:`${RULE_LABELS[key]} · not seen live`, ok:false, title:r.reason});
+    const href = chipProof(h, key, f, proofs) || url;
+    if (r.state === 'confirmed') add({label:`${RULE_LABELS[key]} · live`, ok:true, href}, key);
+    else if (r.state === 'review') add({label:`needs review: ${RULE_LABELS[key]}`, review:true, href, title:r.reason}, key);
+    else add({label:`${RULE_LABELS[key]} · not seen live`, ok:false, title:r.reason, href}, key);
   };
   if (rules.like) ruleChip('like',`${base}/likes`);
-  else if (b.liked) chips.push({label:'liked', ok:(b.liked||[]).includes(h)});
+  else if (b.liked) add({label:'liked', ok:(b.liked||[]).includes(h)}, 'like');
   if (rules.repost) ruleChip('repost',`${base}/retweets`);
-  else if (b.reposted) chips.push({label:'reposted', ok:(b.reposted||[]).includes(h)});
+  else if (b.reposted) add({label:'reposted', ok:(b.reposted||[]).includes(h)}, 'repost');
   if (rules.quote) ruleChip('quote', `${base}/quotes`);
-  else if (b.quoted) chips.push({label:'quoted', ok:(b.quoted||[]).includes(h)});
+  else if (b.quoted) add({label:'quoted', ok:(b.quoted||[]).includes(h)}, 'quote');
   if (rules.repostOrQuote) ruleChip('repostOrQuote',`${base}/retweets`);
   else if (!rules.repost && !rules.quote && (b.reposted || b.quoted || b.repostOrQuote))
-    chips.push({label:'reposted or quoted', ok:[...(b.reposted||[]),...(b.quoted||[]),...(b.repostOrQuote||[])].includes(h)});
+    add({label:'reposted or quoted', ok:[...(b.reposted||[]),...(b.quoted||[]),...(b.repostOrQuote||[])].includes(h)}, 'repostOrQuote');
   if (rules.comment) ruleChip('comment',base);
-  else if (b.commented) chips.push({label:'commented', ok:(b.commented||[]).includes(h)});
+  else if (b.commented) add({label:'commented', ok:(b.commented||[]).includes(h)}, 'comment');
   return chips;
 }
 
@@ -633,15 +661,179 @@ async function publishDraw(draw,extra={}) {
   const winners = draw.slots.filter(Boolean), winnerChips = {}, winnerDetails = {};
   for (const h of winners) {
     winnerDetails[h] = draw.details[h];
-    winnerChips[h] = actionChips(h,draw.form,draw.buckets,draw.details[h]);
+    winnerChips[h] = actionChips(h,draw.form,draw.buckets,draw.details[h],draw.proofs);
   }
   const posts = postList(draw.form);
   const zgWinners = {winners,winnerChips,winnerDetails,seed:draw.seed,postUrl:draw.form.postUrl,
-    eligibleCount:draw.order.length,at:Date.now()};
+    eligibleCount:draw.order.length,at:Date.now(),giveawayId:draw.giveawayId || null};
   if (posts.length > 1) zgWinners.postUrls = posts;
   await chrome.storage.local.set({zgWinners});
   await patch({draw:clone(draw),winners,winnerChips,winnerDetails,seed:draw.seed,verificationLog:[...draw.log],...extra});
 }
+
+/* V1.10 proof screenshots: cropped shots of where each winner did the action.
+ * Cached only for the last three giveaways whose winners were picked (redraws stay on the same giveaway). */
+let proofRun = 0, armedProof = null;
+const shotKey = (h, chip) => `${h}:${chip.shotKind || chip.proof}`;
+async function readProofCache() {
+  const saved = await chrome.storage.local.get('zgProofCache');
+  const cache = saved.zgProofCache && Array.isArray(saved.zgProofCache.giveaways) ? saved.zgProofCache : {giveaways:[]};
+  cache.giveaways = cache.giveaways.filter(g => g && g.id).slice(-PROOF_CACHE_LIMIT);
+  return cache;
+}
+async function writeProofCache(cache) {
+  cache.giveaways = (cache.giveaways || []).filter(g => g && g.id).slice(-PROOF_CACHE_LIMIT);
+  await chrome.storage.local.set({zgProofCache:cache});
+}
+async function rememberGiveaway(id, extra={}) {
+  if (!id) return;
+  const cache = await readProofCache();
+  const i = cache.giveaways.findIndex(g => g.id === id);
+  if (i >= 0) cache.giveaways[i] = {...cache.giveaways[i], ...extra, id,
+    shots:{...(cache.giveaways[i].shots||{}), ...(extra.shots||{})},
+    shotStatus:{...(cache.giveaways[i].shotStatus||{}), ...(extra.shotStatus||{})}};
+  else {
+    cache.giveaways.push({id, at:Date.now(), shots:{}, shotStatus:{}, ...extra});
+    while (cache.giveaways.length > PROOF_CACHE_LIMIT) cache.giveaways.shift();
+  }
+  await writeProofCache(cache);
+}
+function proofPageUrl(chip, f) {
+  const href = String(chip.href || '').split('#')[0];
+  if (chip.proof === 'follow') return `https://x.com/${chip.handle}`;
+  if (chip.proof === 'quote' && /\/status\/\d+$/.test(href) && !href.endsWith('/quotes')) return href;
+  if (chip.proof === 'comment' && /\/status\/\d+$/.test(href) && href !== (postList(f)[0] || '')) return href;
+  return href || listHref(postList(f)[0], chip.proof, chip.handle);
+}
+async function blobToDataUrl(blob) {
+  const buf = new Uint8Array(await blob.arrayBuffer());
+  let bin = '';
+  for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+  return `data:${blob.type || 'image/jpeg'};base64,${btoa(bin)}`;
+}
+async function captureVisibleTabPng(windowId) {
+  let last;
+  for (let i = 0; i < 4; i++) {
+    try { return await chrome.tabs.captureVisibleTab(windowId, {format:'png'}); }
+    catch (e) {
+      last = e;
+      if (!/quota|MAX_CAPTURE/i.test(String(e && e.message || e))) throw e;
+      await delay(600);
+    }
+  }
+  throw last;
+}
+async function cropShot(dataUrl, rect) {
+  const res = await fetch(dataUrl);
+  const bmp = await createImageBitmap(await res.blob());
+  const dpr = rect?.dpr || 1;
+  const sx = Math.max(0, Math.round((rect?.x || 0) * dpr));
+  const sy = Math.max(0, Math.round((rect?.y || 0) * dpr));
+  const sw = Math.max(1, Math.min(bmp.width - sx, Math.round((rect?.width || bmp.width) * dpr)));
+  const sh = Math.max(1, Math.min(bmp.height - sy, Math.round((rect?.height || bmp.height) * dpr)));
+  const maxW = 900;
+  const scale = sw > maxW ? maxW / sw : 1;
+  const canvas = new OffscreenCanvas(Math.max(1, Math.round(sw * scale)), Math.max(1, Math.round(sh * scale)));
+  canvas.getContext('2d').drawImage(bmp, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+  bmp.close();
+  return blobToDataUrl(await canvas.convertToBlob({type:'image/jpeg', quality:0.72}));
+}
+async function captureChipShot(token, chip, f) {
+  const url = proofPageUrl(chip, f);
+  if (!url) return null;
+  const tab = await chrome.tabs.create({url, active:true});
+  token.tabs.add(tab.id);
+  try {
+    await patch({ownedTabs:[...token.tabs]});
+    const started = Date.now();
+    while ((await chrome.tabs.get(tab.id)).status !== 'complete') {
+      check(token);
+      if (Date.now() - started > 45000) throw Error('Proof page load timed out.');
+      await delay(250);
+    }
+    await delay(1200); check(token);
+    if (tab.windowId != null) await chrome.windows.update(tab.windowId, {focused:true}).catch(() => {});
+    try { await chrome.tabs.sendMessage(tab.id, {type:'PING'}); }
+    catch {
+      await chrome.scripting.executeScript({target:{tabId:tab.id}, files:['page-hook.js'], world:'MAIN'}).catch(()=>{});
+      await chrome.scripting.executeScript({target:{tabId:tab.id}, files:['content.js']});
+    }
+    const postId = (postList(f)[0] || '').split('/').pop();
+    let found;
+    try {
+      found = await Promise.race([
+        chrome.tabs.sendMessage(tab.id, {type:'FIND_PROOF', options:{handle:chip.handle, kind:chip.proof, postId, maxRounds:80, timeoutMs:45000}}),
+        delay(55000).then(() => { throw Error('Proof search timed out.'); })
+      ]);
+    } catch (e) {
+      await chrome.tabs.sendMessage(tab.id, {type:'ABORT'}).catch(() => {});
+      throw e;
+    }
+    if (!found?.ok || !found.found) return {href: found?.href || url, shot:null};
+    await delay(200);
+    // Keep the find/re-verify glow on the live page, but drop it before the hover screenshot.
+    await chrome.tabs.sendMessage(tab.id, {type:'CLEAR_PROOF_HIGHLIGHT'}).catch(() => {});
+    await delay(80);
+    // captureVisibleTab screenshots the active tab of the window, and Chrome rejects it
+    // unless the extension has <all_urls> (host access to x.com alone is not enough).
+    await chrome.tabs.update(tab.id, {active:true});
+    if (tab.windowId != null) await chrome.windows.update(tab.windowId, {focused:true}).catch(() => {});
+    const dataUrl = await captureVisibleTabPng(tab.windowId);
+    const shot = await cropShot(dataUrl, found.rect);
+    let href = found.href || url;
+    if (chip.proof === 'like' || chip.proof === 'repost' || chip.proof === 'repostOrQuote' || chip.proof === 'follow')
+      href = (chip.proof === 'follow' ? `https://x.com/${chip.handle}` : url.split('#')[0]) + proofHash(chip.proof, chip.handle);
+    return {href, shot, post: postList(f)[0]};
+  } finally {
+    token.tabs.delete(tab.id);
+    await chrome.tabs.remove(tab.id).catch(() => {});
+    if (job === token) await patch({ownedTabs:[...token.tabs]});
+  }
+}
+async function captureGiveawayProofs(token, draw) {
+  const id = draw.giveawayId; if (!id) return;
+  await patch({status:'Capturing proof screenshots for the winners tab…'});
+  await rememberGiveaway(id, {postUrls:postList(draw.form), seed:draw.seed, at:Date.now()});
+  draw.proofs = draw.proofs || {};
+  const winners = draw.slots.filter(Boolean);
+  // Only capture actions the winner actually did. Searching quotes for a red "quoted"
+  // chip walks the original post's whole quote list and made Pick look hung at the end.
+  const chipsFor = h => actionChips(h, draw.form, draw.buckets, draw.details[h], draw.proofs)
+    .filter(c => c.proof && c.handle && c.ok);
+  let n = 0, total = 0;
+  for (const h of winners) total += chipsFor(h).length;
+  const cachedGiveaway = (await readProofCache()).giveaways.find(g => g.id === id) || {};
+  const cached = cachedGiveaway.shots || {};
+  for (const h of winners) {
+    check(token);
+    draw.proofs[h] = draw.proofs[h] || {};
+    for (const chip of chipsFor(h)) {
+      check(token); n++;
+      const key = shotKey(h, chip);
+      if (cached[key]) { await rememberGiveaway(id, {shotStatus:{[key]:'ready'}}); continue; }
+      await rememberGiveaway(id, {shotStatus:{[key]:'pending'}});
+      await patch({status:`Capturing proof ${n}/${total} · @${h} · ${chip.label}…`});
+      try {
+        const got = await captureChipShot(token, chip, draw.form);
+        if (got?.href) {
+          const kind = chip.proof === 'repostOrQuote'
+            ? (draw.buckets?.quoted || []).includes(h) && !(draw.buckets?.reposted || []).includes(h) ? 'quote' : 'repost'
+            : chip.proof;
+          draw.proofs[h][chip.proof] = {href: got.href, post: got.post};
+          if (kind !== chip.proof) draw.proofs[h][kind] = {href: got.href, post: got.post};
+        }
+        if (got?.shot) await rememberGiveaway(id, {shots:{[key]: got.shot}, shotStatus:{[key]:'ready'}});
+        else await rememberGiveaway(id, {shotStatus:{[key]:'failed'}});
+      } catch (e) {
+        check(token);
+        await rememberGiveaway(id, {shotStatus:{[key]:'failed'}});
+        await patch({status:`Proof capture skipped for @${h} (${e.message}). Winners are unchanged.`});
+      }
+    }
+  }
+  await publishDraw(draw);
+}
+
 const reviewCount = draw => draw.slots.filter(h => h && draw.details[h]?.verdict !== 'verified').length;
 
 /*
@@ -690,13 +882,20 @@ async function pick(token,f) {
   f.seedText = String(seed);
   // Draw snapshot: rules, collected lists and seeded order are frozen for later redraws.
   const draw = {form:clone(f), seed, buckets:clone(b), order:seededOrder(candidates,seed), cursor:0,
-    slots:Array(f.winnerCount).fill(null), discarded:[], rejected:[], details:{}, log:[]};
+    slots:Array(f.winnerCount).fill(null), discarded:[], rejected:[], details:{}, log:[],
+    giveawayId:crypto.randomUUID(), proofs:{}};
   await patch({form:f,seed,winners:[],winnerChips:{},winnerDetails:{},draw:null,verificationLog:[],status:'Picking provisional winners…'});
   await chrome.storage.local.remove('zgWinners');
   await fillSlots(token,draw);
   await finishDraw(token,draw,'Draw complete');
   const winners = draw.slots.filter(Boolean);
-  if (winners.length) await chrome.tabs.create({url:chrome.runtime.getURL('winners.html'),active:true});
+  if (winners.length) {
+    await rememberGiveaway(draw.giveawayId, {postUrls:postList(draw.form), seed:draw.seed, at:Date.now()});
+    await chrome.tabs.create({url:chrome.runtime.getURL('winners.html'),active:true});
+    try { await captureGiveawayProofs(token, draw); }
+    catch (e) { check(token); await patch({status:`Draw complete. Proof screenshots did not finish (${e.message}).`}); }
+    await finishDraw(token, draw, 'Draw complete');
+  }
 }
 
 async function finishDraw(token,draw,prefix) {
@@ -709,6 +908,8 @@ async function finishDraw(token,draw,prefix) {
 async function redraw(token,handle) {
   const draw = clone(state.draw), i = draw.slots.indexOf(handle);
   if (i < 0) throw Error(`@${handle} is not a current winner.`);
+  if (!draw.giveawayId) draw.giveawayId = crypto.randomUUID();
+  draw.proofs = draw.proofs || {};
   for (let round = 1; round <= MAX_SECOND_PASS_ROUNDS; round++) {
     check(token);
     const h = nextCandidate(draw);
@@ -724,6 +925,10 @@ async function redraw(token,handle) {
     }
     draw.discarded.push(handle); draw.slots[i] = h; draw.details[h] = res[h]; delete draw.details[handle];
     draw.log.push({handle:h,ok:true,reason:`Redraw replaced @${handle}`});
+    if (draw.proofs) delete draw.proofs[handle];
+    await finishDraw(token,draw,`Redraw: @${handle} replaced by @${h}`);
+    try { await captureGiveawayProofs(token, draw); }
+    catch (e) { check(token); }
     await finishDraw(token,draw,`Redraw: @${handle} replaced by @${h}`);
     return;
   }
@@ -855,21 +1060,86 @@ async function startRedraw(handle) {
   return launch('REDRAW', token => redraw(token,h));
 }
 
+const REVERIFY_LIST = {
+  like: {bucket:'liked', url: base => `${base}/likes`, mode:'likes'},
+  comment: {bucket:'commented', url: base => base, mode:'replies'},
+  repost: {bucket:'reposted', url: base => `${base}/retweets`, mode:'retweets'},
+  quote: {bucket:'quoted', url: base => `${base}/quotes`, mode:'quotes'},
+  repostOrQuote: {bucket:'repostOrQuote', url: base => `${base}/retweets`, mode:'retweets'},
+};
+async function reverifyChip(token, handle, kind) {
+  const draw = clone(state.draw);
+  if (!draw.slots.includes(handle)) throw Error(`@${handle} is not a current winner.`);
+  const spec = REVERIFY_LIST[kind];
+  if (!spec && kind !== 'follow') throw Error('That chip cannot be re-checked.');
+  await patch({picking:true, status:`Re-checking ${kind} for @${handle}…`});
+  let result;
+  if (kind === 'follow') {
+    const targets = Object.keys(draw.details[handle]?.follows || {});
+    const follows = targets.length ? await verifyFollowLive(token, handle, targets, draw.form) : {};
+    draw.details[handle].follows = {...(draw.details[handle].follows || {}), ...follows};
+    result = Object.values(follows).every(r => r.state === 'confirmed') ? {state:'confirmed'} : {state:'review', reason:'Follow re-check did not confirm every account'};
+  } else {
+    const scans = [];
+    for (const base of postList(draw.form)) {
+      const opts = spec.mode === 'replies' ? {postId:base.split('/').pop(), includeProbableSpam:true, preferAllReplies:true} : {};
+      const r = await attempt(token, spec.url(base), spec.mode, {want:[handle], maxIdleRounds:8, maxRounds:80, timeoutMs:VERIFY_SCAN_TIMEOUT_MS, progressLabel:`Re-check · ${kind}`, ...opts});
+      scans.push(r);
+      if ((r.res?.handles || []).includes(handle)) break;
+      if (kind === 'repostOrQuote') {
+        const q = await attempt(token, `${base}/quotes`, 'quotes', {want:[handle], maxIdleRounds:8, maxRounds:80, timeoutMs:VERIFY_SCAN_TIMEOUT_MS, progressLabel:'Re-check · quotes'});
+        scans.push(q);
+        if ((q.res?.handles || []).includes(handle)) break;
+      }
+    }
+    result = classify(handle, scans);
+    if (result.state === 'confirmed')
+      draw.buckets[spec.bucket] = [...new Set([...(draw.buckets[spec.bucket] || []), handle])];
+    if (draw.details[handle]?.rules?.[kind]) draw.details[handle].rules[kind] = result;
+  }
+  if (result.state === 'confirmed') {
+    draw.details[handle].verdict = verdictOf(draw.details[handle]);
+    const chips = actionChips(handle, draw.form, draw.buckets, draw.details[handle], draw.proofs);
+    const chip = chips.find(c => c.proof === kind && c.ok);
+    if (chip) {
+      try {
+        const got = await captureChipShot(token, chip, draw.form);
+        if (got?.shot && draw.giveawayId) await rememberGiveaway(draw.giveawayId, {shots:{[shotKey(handle, chip)]: got.shot}, shotStatus:{[shotKey(handle, chip)]:'ready'}});
+        if (got?.href) {
+          draw.proofs = draw.proofs || {}; draw.proofs[handle] = draw.proofs[handle] || {};
+          draw.proofs[handle][kind] = {href: got.href};
+        }
+      } catch (e) { check(token); }
+    }
+  }
+  const label = result.state === 'confirmed' ? 'confirmed' : result.state === 'failed' ? 'still not seen' : 'needs review';
+  await publishDraw(draw, {picking:false, status:`Re-check ${kind} for @${handle}: ${label}. Winner kept.`});
+}
+async function startReverify(handle, kind) {
+  if (job) throw Error('Already running. Use Stop first.');
+  const h = norm(handle);
+  if (!state.draw || !state.draw.slots.includes(h)) throw Error('Nothing to re-check: pick winners first.');
+  return launch('REVERIFY', token => reverifyChip(token, h, String(kind || '')));
+}
+
 // Message router. Only extension pages may control jobs; X content scripts may only report scans.
 chrome.runtime.onMessage.addListener((msg,sender,respond) => {
   if (sender.id !== chrome.runtime.id) return;
-  const commands = ['GET_STATE','SAVE_FORM','SET_SETTINGS','OPEN_PANEL','START','STOP','PICK','REDRAW','VERIFY_FOLLOW','RESET','DISMISS_LEGACY','PAGE_PROGRESS','PAGE_RESULT'];
+  const commands = ['GET_STATE','SAVE_FORM','SET_SETTINGS','OPEN_PANEL','START','STOP','PICK','REDRAW','VERIFY_FOLLOW','REVERIFY_CHIP','RESET','DISMISS_LEGACY','PAGE_PROGRESS','PAGE_RESULT','ARM_PROOF','GET_ARMED_PROOF'];
   if (!commands.includes(msg?.type)) return;
   (async () => {
     await ready;
-    if (sender.tab && !String(sender.url||'').startsWith(chrome.runtime.getURL('')) && !['PAGE_PROGRESS','PAGE_RESULT'].includes(msg.type)) throw Error('Untrusted command source.');
+    if (sender.tab && !String(sender.url||'').startsWith(chrome.runtime.getURL('')) && !['PAGE_PROGRESS','PAGE_RESULT','GET_ARMED_PROOF'].includes(msg.type)) throw Error('Untrusted command source.');
     if (msg.type==='GET_STATE') {await writeQueue; return {ok:true,state};}
+    if (msg.type==='ARM_PROOF') {armedProof = {handle:norm(msg.handle), kind:String(msg.kind||''), postId:msg.postId||null, at:Date.now()}; return {ok:true};}
+    if (msg.type==='GET_ARMED_PROOF') {return {ok:true, proof: armedProof && Date.now() - armedProof.at < 120000 ? armedProof : null};}
     if (msg.type==='SAVE_FORM') {if (job) throw Error('Stop before editing rules.'); await patch({form:cleanForm(msg.form)});}
     if (msg.type==='SET_SETTINGS') {await patch({separateTab:!!msg.separateTab}); if (state.separateTab) await openPanel(true,true);}
     if (msg.type==='OPEN_PANEL') await openPanel(msg.focus!==false, msg.focus!==false);
     if (msg.type==='START'||msg.type==='PICK') return start(msg.type,msg.form);
     if (msg.type==='REDRAW') return startRedraw(msg.handle);
     if (msg.type==='VERIFY_FOLLOW') return startVerify(msg.handle);
+    if (msg.type==='REVERIFY_CHIP') return startReverify(msg.handle, msg.kind);
     if (msg.type==='STOP') await stop();
     if (msg.type==='RESET') await reset();
     if (msg.type==='DISMISS_LEGACY') await patch({legacyBonusHandles:[]});
@@ -884,4 +1154,4 @@ chrome.tabs.onRemoved.addListener(id => {
   job?.pending.get(id)?.reject(Error('Collection tab was closed. Saved completed pools retained.'));
 });
 
-globalThis.__zgTest = {pool, repostModeOK, engagementOK, excluded, cleanForm, postBase, postList, seededOrder, followageResults, verdictOf, classify};
+globalThis.__zgTest = {pool, repostModeOK, engagementOK, excluded, cleanForm, postBase, postList, seededOrder, followageResults, verdictOf, classify, actionChips, chipProof, listHref, PROOF_CACHE_LIMIT};

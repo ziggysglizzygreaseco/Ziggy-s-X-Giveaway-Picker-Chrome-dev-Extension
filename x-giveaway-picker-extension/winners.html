@@ -9,15 +9,24 @@
 </head>
 <body>
   <div class="bg"></div>
-  <main class="card">
+  <main class="card" id="shotArea">
     <p class="brand">Ziggy's Giveaway Picker</p>
     <h1>Winners</h1>
     <ol id="list"></ol>
-    <p id="status" class="meta" role="status" aria-live="polite"></p>
     <p id="meta" class="meta"></p>
     <p id="post" class="post"></p>
     <p id="empty" class="empty hidden">No winners stored yet. Pick winners from the extension popup.</p>
   </main>
+  <div class="tools" id="tools">
+    <button type="button" id="btnCopyImg" class="tool" disabled>Copy</button>
+    <button type="button" id="btnDownloadImg" class="tool" disabled>Download</button>
+  </div>
+  <div id="winnerControls" class="winner-controls"></div>
+  <p id="status" class="meta status-line" role="status" aria-live="polite"></p>
+  <div id="chipPreview" class="chip-preview hidden" hidden>
+    <img id="chipPreviewImg" alt="Proof screenshot" />
+    <p id="chipPreviewNote" class="chip-preview-note"></p>
+  </div>
   <script src="winners.js"></script>
 </body>
 </html>

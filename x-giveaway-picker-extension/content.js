@@ -476,10 +476,138 @@ async function scan(mode,opts) {
   if(mode==='profileFollow') return profileFollow(opts);
   return collect(mode,opts);
 }
+
+/* V1.10: find where a winner did an action, highlight it, and report a crop box for screenshots.
+ * Never clicks like/repost/follow. Hash #zg-proof=kind:handle is used when a chip is opened. */
+const PROOF_HIGHLIGHT = 'zg-proof-highlight';
+function ensureProofStyle() {
+  if (document.getElementById('zg-proof-style')) return;
+  const s = document.createElement('style');
+  s.id = 'zg-proof-style';
+  s.textContent = `.${PROOF_HIGHLIGHT}{outline:3px solid #ff2bd6 !important;outline-offset:3px;box-shadow:0 0 0 8px rgba(255,43,214,.35) !important;background:rgba(255,43,214,.12) !important;border-radius:12px;}`;
+  document.documentElement.appendChild(s);
+}
+function highlightProof(el) {
+  ensureProofStyle();
+  document.querySelectorAll('.' + PROOF_HIGHLIGHT).forEach(n => n.classList.remove(PROOF_HIGHLIGHT));
+  el.classList.add(PROOF_HIGHLIGHT);
+}
+function clearProofHighlight() {
+  document.querySelectorAll('.' + PROOF_HIGHLIGHT).forEach(n => n.classList.remove(PROOF_HIGHLIGHT));
+}
+function tweetHref(article, handle) {
+  const stamp = [...(article.querySelectorAll('a[href*="/status/"]'))].find(a => a.querySelector('time'));
+  if (!stamp) return null;
+  try {
+    const u = new URL(stamp.getAttribute('href'), location.origin);
+    const m = u.pathname.match(/^\/([a-z0-9_]{1,15})\/status\/(\d+)/i);
+    if (!m) return null;
+    return `https://x.com/${(handle || m[1]).toLowerCase()}/status/${m[2]}`;
+  } catch { return null; }
+}
+function proofRect(el) {
+  const r = el.getBoundingClientRect();
+  const pad = 8;
+  const x = Math.max(0, r.left - pad), y = Math.max(0, r.top - pad);
+  const right = Math.min(window.innerWidth, r.right + pad), bottom = Math.min(window.innerHeight, r.bottom + pad);
+  return {x, y, width: Math.max(1, right - x), height: Math.max(1, bottom - y),
+    dpr: window.devicePixelRatio || 1, vw: window.innerWidth, vh: window.innerHeight};
+}
+function parseProofHash() {
+  const raw = decodeURIComponent(String(location.hash || '').replace(/^#/, ''));
+  const m = raw.match(/^zg-proof=(like|repost|quote|comment|repostOrQuote|follow):([a-z0-9_]{1,15})$/i);
+  return m ? {kind: m[1], handle: m[2].toLowerCase()} : null;
+}
+function listModeFor(kind) {
+  if (kind === 'like') return 'likes';
+  if (kind === 'repost' || kind === 'repostOrQuote') return 'retweets';
+  if (kind === 'quote') return 'quotes';
+  if (kind === 'comment') return 'replies';
+  return null;
+}
+async function findProof(opts) {
+  aborted = false;
+  resetHook();
+  const handle = String(opts.handle || '').toLowerCase();
+  const kind = String(opts.kind || '');
+  if (!/^[a-z0-9_]{1,15}$/.test(handle)) return {ok:false, error:'Invalid handle.'};
+  for (let n = 0; n < 24; n++) { check(); if (primary().querySelector('article, [data-testid="UserCell"], [data-testid="UserName"]')) break; await wait(400); }
+  let el = null, href = location.href.split('#')[0];
+  if (kind === 'follow') {
+    const root = primary();
+    el = root.querySelector('[data-testid="UserName"]') || root.querySelector('[data-testid="primaryColumn"]') || root;
+    href = `https://x.com/${handle}`;
+  } else {
+    const mode = listModeFor(kind);
+    const postId = opts.postId || location.pathname.match(/\/status\/(\d+)/)?.[1];
+    if (mode === 'replies' && opts.preferAllReplies !== false) await allReplies({spamClicks:0});
+    const clicked = new Set();
+    const started = Date.now();
+    const budget = opts.timeoutMs || 45000;
+    const seen = new Set();
+    let idle = 0, recovers = 0;
+    // Same hang-fix idea as Collect/Pick: lingering GraphQL "more" hints must not keep
+    // a quotes/likes proof search scrolling after the visible list has stopped adding names.
+    // Count unique handles, not scrollHeight, because X virtualized lists keep changing height.
+    for (let round = 0; round < (opts.maxRounds || 80); round++) {
+      check();
+      if (Date.now() - started > budget) break;
+      if (mode === 'replies') expandHidden({spamClicks:0}, clicked);
+      const rows = readRows(mode, postId);
+      const hit = rows.find(r => r.h === handle);
+      if (hit) { el = hit.row; break; }
+      let grew = false;
+      for (const r of rows) if (r.h && !seen.has(r.h)) { seen.add(r.h); grew = true; }
+      idle = grew ? 0 : idle + 1;
+      const sc = scroller();
+      if (round > 2 && idle >= 6) {
+        if ((hook.moreAvailable || hook.hasMoreThreads) && recovers < 3) {
+          recovers++; hook.moreAvailable = false; hook.hasMoreThreads = false;
+          stallRecover(sc); await wait(800); idle = 0; continue;
+        }
+        break;
+      }
+      if (round > 2 && isAtBottom(sc) && !hook.moreAvailable && idle >= 2) break;
+      scrollOnce(sc, rows);
+      await wait(650);
+    }
+    if (el && (kind === 'quote' || kind === 'comment')) href = tweetHref(el, handle) || href;
+    else if (kind === 'like') href = `${href.split('?')[0].replace(/\/$/, '')}`.replace(/\/likes$/, '') + '/likes';
+    else if (kind === 'repost' || kind === 'repostOrQuote') href = href.replace(/\/(likes|quotes)$/, '') + (href.includes('/retweets') ? '' : '/retweets');
+  }
+  if (!el) return {ok:true, found:false, href, handle, kind};
+  el.scrollIntoView({block:'center', behavior:'instant'});
+  await wait(350);
+  highlightProof(el);
+  await wait(150);
+  return {ok:true, found:true, href, handle, kind, rect: proofRect(el)};
+}
+function pageMatchesProof(kind) {
+  const p = location.pathname.toLowerCase();
+  if (kind === 'like') return /\/status\/\d+\/likes\/?$/.test(p);
+  if (kind === 'repost' || kind === 'repostOrQuote') return /\/status\/\d+\/(retweets|quotes)\/?$/.test(p);
+  if (kind === 'quote') return /\/status\/\d+(\/quotes)?\/?$/.test(p);
+  if (kind === 'comment') return /\/status\/\d+\/?$/.test(p);
+  if (kind === 'follow') return /^\/[a-z0-9_]{1,15}\/?$/.test(p);
+  return false;
+}
+async function maybeHighlightFromPage() {
+  const fromHash = parseProofHash();
+  let armed = null;
+  try { armed = (await chrome.runtime.sendMessage({type:'GET_ARMED_PROOF'}))?.proof || null; } catch {}
+  const spec = fromHash || (armed && pageMatchesProof(armed.kind) ? armed : null);
+  if (!spec?.handle || !spec?.kind) return;
+  try { await findProof({handle: spec.handle, kind: spec.kind, postId: spec.postId, maxRounds: 80, timeoutMs: 45000}); } catch {}
+}
 chrome.runtime.onMessage.addListener((msg,sender,reply)=>{
   if(sender.id!==chrome.runtime.id) return;
   if(msg?.type==='PING') {reply({ok:true});return;}
   if(msg?.type==='ABORT') {aborted=true;reply({ok:true});return;}
+  if(msg?.type==='FIND_PROOF') {
+    findProof(msg.options||{}).then(reply, e => reply({ok:false, error:e.message}));
+    return true;
+  }
+  if(msg?.type==='CLEAR_PROOF_HIGHLIGHT') {clearProofHighlight(); reply({ok:true}); return;}
   if(msg?.type==='COLLECT_PAGE') {aborted=false;
     reply({ok:true,started:true});
     const finish = result => chrome.runtime.sendMessage({type:'PAGE_RESULT',jobId:msg.options?.jobId,result}).catch(()=>{});
@@ -487,4 +615,6 @@ chrome.runtime.onMessage.addListener((msg,sender,reply)=>{
       .then(finish,e=>finish({ok:false,error:e.message}));
   }
 });
+maybeHighlightFromPage();
+window.addEventListener('hashchange', () => { maybeHighlightFromPage(); });
 })();
