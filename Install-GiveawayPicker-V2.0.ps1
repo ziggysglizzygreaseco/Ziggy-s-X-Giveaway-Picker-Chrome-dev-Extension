@@ -977,6 +977,24 @@ function Find-ReadyExtensionsWindow {
     return $null
 }
 
+function Wait-ForChromeWindow {
+    param([int]$TimeoutSeconds = 20)
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $nextLog = Get-Date
+    while ((Get-Date) -lt $deadline) {
+        if ((Get-Date) -ge $nextLog) {
+            $left = [Math]::Max(0, [int]($deadline - (Get-Date)).TotalSeconds)
+            Write-Log ("Still waiting for a Chrome window to appear. {0}s left." -f $left)
+            $nextLog = (Get-Date).AddSeconds(2)
+        }
+        $hwnd = [GiveawayChromeUi]::FindExistingChromeWindow()
+        if ($hwnd -ne [IntPtr]::Zero) { return $hwnd }
+        Start-Sleep -Milliseconds 400
+    }
+    Write-Log ("Timed out after {0}s waiting for a Chrome window." -f $TimeoutSeconds) 'WARN'
+    return [IntPtr]::Zero
+}
+
 function Wait-ForExtensionsPage {
     param([int]$TimeoutSeconds = 25)
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
@@ -1077,27 +1095,47 @@ function Open-ChromeExtensionsPage {
     }
     Write-Log 'chrome://extensions was not already open. The script will open it once.'
 
+    $startedChrome = $false
+    $hwnd = [IntPtr]::Zero
     if ($chromeWindows.Count -gt 0) {
-        Write-Log ("A Chrome window is open. Opening chrome://extensions once in an existing window on profile {0}." -f $ProfileDirectory)
         $hwnd = [GiveawayChromeUi]::FindExistingChromeWindow()
         if ($hwnd -eq [IntPtr]::Zero) {
             Start-Sleep -Seconds 1
             $hwnd = [GiveawayChromeUi]::FindExistingChromeWindow()
         }
-        if ($hwnd -eq [IntPtr]::Zero) {
+    }
+
+    if ($hwnd -eq [IntPtr]::Zero) {
+        if ($chromeWindows.Count -gt 0) {
             Write-Log 'The Chrome window disappeared before chrome://extensions could be opened. Starting Chrome once so a window opens.'
-            Start-ChromeExtensionsUrl -ChromePath $ChromePath -ProfileDirectory $ProfileDirectory
-        } else {
-            Open-ExtensionsFromAddressBar -Hwnd $hwnd
-        }
-    } else {
-        if ($chromeProcs.Count -gt 0) {
-            Write-Log ("Chrome processes are running, but no Chrome window is open. Starting Chrome once so a window opens on chrome://extensions for profile {0}." -f $ProfileDirectory)
+        } elseif ($chromeProcs.Count -gt 0) {
+            Write-Log ("Chrome processes are running, but no Chrome window is open. Starting Chrome once so a window opens for profile {0}." -f $ProfileDirectory)
         } else {
             Write-Log ("Chrome is not running. Starting it once on profile {0}." -f $ProfileDirectory)
         }
         Start-ChromeExtensionsUrl -ChromePath $ChromePath -ProfileDirectory $ProfileDirectory
+        $startedChrome = $true
+        Write-Log 'Waiting for a Chrome window to appear.'
+        $hwnd = Wait-ForChromeWindow -TimeoutSeconds 20
+        if ($hwnd -eq [IntPtr]::Zero) {
+            Write-WindowSnapshot 'Chrome window did not appear'
+            throw 'Chrome did not open a window. chrome://extensions could not be opened.'
+        }
+        Write-Log ("A Chrome window appeared: '{0}'." -f [GiveawayChromeUi]::WindowTitle($hwnd))
     }
+
+    $root = Find-OpenExtensionsPage -SwitchToTab
+    if ($root) {
+        Write-Log 'chrome://extensions was already open. Switched to that tab.'
+        return $root
+    }
+
+    if ($startedChrome) {
+        Write-Log 'Developer mode and Load unpacked are not visible after Chrome opened. Chrome may have restored earlier tabs. Opening chrome://extensions once in that existing window.'
+    } else {
+        Write-Log ("A Chrome window is open. Opening chrome://extensions once in an existing window on profile {0}." -f $ProfileDirectory)
+    }
+    Open-ExtensionsFromAddressBar -Hwnd $hwnd
 
     Write-Log 'Waiting until Developer mode or Load unpacked is visible.'
     $root = Wait-ForExtensionsPage -TimeoutSeconds 25
@@ -1106,6 +1144,7 @@ function Open-ChromeExtensionsPage {
         return $root
     }
 
+    Write-Log 'chrome://extensions did not become visible after the wait. Developer mode and Load unpacked were not found.' 'ERROR'
     Write-ControlSnapshot -Root (Find-ReadyExtensionsWindow) -Reason 'after opening chrome://extensions'
     Write-WindowSnapshot 'extensions page not visible'
     throw 'chrome://extensions did not become visible. Developer mode and Load unpacked were not found.'
