@@ -57,6 +57,10 @@ This version is about a more reliable Collect, plus a plain-English choice for c
 - **Hover always answers:** a chip shows the cropped proof screenshot on hover, or a short note if capture has not finished or failed. Clicking a green chip still opens the link.
 - **Red chips re-check:** click a red chip (for example “quoted” when they did not quote) to re-verify that one check and update the chip. The winner is not removed.
 
+## V2.0
+- **Hover screenshots actually capture:** Chrome blocked `captureVisibleTab` unless the extension had `<all_urls>` (X host access alone was not enough), so every chip hover said capture failed. V2.0 adds that permission so the cropped proof shot can be taken. After loading this version, approve the new permission if Chrome asks. Later versions stay on 2.x.
+- Green-chip links, red-chip re-check, Pick finish, and the chip-clipping fix stay as in V1.11.
+
 ## Limits
 - X controls what it shows. Lists can load slowly, be hidden, or be incomplete, and page layouts change.
 - Comment checks can count replies anywhere in the conversation, including nested replies, not only direct replies.

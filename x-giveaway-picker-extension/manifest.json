@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Ziggy's Giveaway Picker",
-  "version": "1.11.0",
+  "version": "2.0.0",
   "description": "Pick random giveaway winners for an X post. Reads handles from X pages in your own browser, locally. Never posts.",
   "permissions": [
     "storage",
@@ -13,7 +13,8 @@
     "*://x.com/*",
     "*://*.x.com/*",
     "*://twitter.com/*",
-    "*://*.twitter.com/*"
+    "*://*.twitter.com/*",
+    "<all_urls>"
   ],
   "icons": {
     "16": "icons/icon16.png",

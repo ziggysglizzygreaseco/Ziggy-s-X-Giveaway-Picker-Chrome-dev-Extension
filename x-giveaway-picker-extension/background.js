@@ -711,6 +711,18 @@ async function blobToDataUrl(blob) {
   for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
   return `data:${blob.type || 'image/jpeg'};base64,${btoa(bin)}`;
 }
+async function captureVisibleTabPng(windowId) {
+  let last;
+  for (let i = 0; i < 4; i++) {
+    try { return await chrome.tabs.captureVisibleTab(windowId, {format:'png'}); }
+    catch (e) {
+      last = e;
+      if (!/quota|MAX_CAPTURE/i.test(String(e && e.message || e))) throw e;
+      await delay(600);
+    }
+  }
+  throw last;
+}
 async function cropShot(dataUrl, rect) {
   const res = await fetch(dataUrl);
   const bmp = await createImageBitmap(await res.blob());
@@ -759,7 +771,11 @@ async function captureChipShot(token, chip, f) {
     }
     if (!found?.ok || !found.found) return {href: found?.href || url, shot:null};
     await delay(200);
-    const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {format:'png'});
+    // captureVisibleTab screenshots the active tab of the window, and Chrome rejects it
+    // unless the extension has <all_urls> (host access to x.com alone is not enough).
+    await chrome.tabs.update(tab.id, {active:true});
+    if (tab.windowId != null) await chrome.windows.update(tab.windowId, {focused:true}).catch(() => {});
+    const dataUrl = await captureVisibleTabPng(tab.windowId);
     const shot = await cropShot(dataUrl, found.rect);
     let href = found.href || url;
     if (chip.proof === 'like' || chip.proof === 'repost' || chip.proof === 'repostOrQuote' || chip.proof === 'follow')
