@@ -806,7 +806,7 @@ async function stop() {
   await patch({collecting:false,picking:false,verifying:null,ownedTabs:[],status:'Stopped. Saved completed pools and confirmed slots retained; ready.'});
 }
 
-// Reset: clear scrape results, winners, verification, draw and status. Giveaway rules (form) are kept.
+// Reset: clear scrape results, winners, verification, draw, seed and status. Giveaway rules (form) are kept.
 async function reset() {
   if (job) throw Error('Stop the running job before Reset.');
   stopFlag = false;
@@ -814,9 +814,12 @@ async function reset() {
   const form = clone(state.form || {});
   form.postUrl = postLines(form).map(u => u.trim()).find(Boolean) || form.postUrl || '';
   delete form.postUrls;
+  // Pick writes the used seed into form.seedText so a later draw can repeat it.
+  // Reset must drop that value (blank = auto) or the next Pick would reuse the old seed.
+  form.seedText = '';
   await patch({form,eligible:[],buckets:{},winners:[],winnerChips:{},winnerDetails:{},draw:null,seed:null,verificationLog:[],
     diagnostics:{},followHints:{},collectedForm:null,coverage:null,sweepLog:null,ownedTabs:[],collecting:false,picking:false,verifying:null,
-    status:'Reset. Collected data and winners cleared; rules kept. Ready to collect.'});
+    status:'Reset. Collected data, winners and seed cleared; rules kept. Ready to collect.'});
 }
 
 function launch(kind,body) {

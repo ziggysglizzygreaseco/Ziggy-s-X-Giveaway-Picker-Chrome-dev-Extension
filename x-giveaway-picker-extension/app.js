@@ -324,7 +324,14 @@ async function run(type) {
 $('btnCollect').onclick=()=>run('START').catch(error);
 $('btnPick').onclick=()=>run('PICK').catch(error);
 $('btnStop').onclick=()=>send('STOP').catch(error);
-$('btnReset').onclick=()=>send('RESET').catch(error);
+$('btnReset').onclick=async()=>{
+  try {
+    await saving; // finish any in-flight form save so it cannot write the old seed back
+    await send('RESET');
+    if($('seed')) $('seed').value='';
+    if($('seedUsed')) $('seedUsed').textContent='';
+  } catch(e) { error(e); }
+};
 $('legacyDismiss').onclick=()=>send('DISMISS_LEGACY').catch(error);
 // Copy/export text: VERIFIED only when every active rule was confirmed live.
 function reviewText(h) {

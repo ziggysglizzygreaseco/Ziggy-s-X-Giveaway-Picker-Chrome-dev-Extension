@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Ziggy's Giveaway Picker",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "description": "Pick random giveaway winners for an X post. Reads handles from X pages in your own browser, locally. Never posts.",
   "permissions": [
     "storage",
