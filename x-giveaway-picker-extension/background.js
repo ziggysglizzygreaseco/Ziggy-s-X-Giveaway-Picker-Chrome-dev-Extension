@@ -689,9 +689,11 @@ async function rememberGiveaway(id, extra={}) {
   if (!id) return;
   const cache = await readProofCache();
   const i = cache.giveaways.findIndex(g => g.id === id);
-  if (i >= 0) cache.giveaways[i] = {...cache.giveaways[i], ...extra, id, shots:{...(cache.giveaways[i].shots||{}), ...(extra.shots||{})}};
+  if (i >= 0) cache.giveaways[i] = {...cache.giveaways[i], ...extra, id,
+    shots:{...(cache.giveaways[i].shots||{}), ...(extra.shots||{})},
+    shotStatus:{...(cache.giveaways[i].shotStatus||{}), ...(extra.shotStatus||{})}};
   else {
-    cache.giveaways.push({id, at:Date.now(), shots:{}, ...extra});
+    cache.giveaways.push({id, at:Date.now(), shots:{}, shotStatus:{}, ...extra});
     while (cache.giveaways.length > PROOF_CACHE_LIMIT) cache.giveaways.shift();
   }
   await writeProofCache(cache);
@@ -745,7 +747,16 @@ async function captureChipShot(token, chip, f) {
       await chrome.scripting.executeScript({target:{tabId:tab.id}, files:['content.js']});
     }
     const postId = (postList(f)[0] || '').split('/').pop();
-    const found = await chrome.tabs.sendMessage(tab.id, {type:'FIND_PROOF', options:{handle:chip.handle, kind:chip.proof, postId, maxRounds:90}});
+    let found;
+    try {
+      found = await Promise.race([
+        chrome.tabs.sendMessage(tab.id, {type:'FIND_PROOF', options:{handle:chip.handle, kind:chip.proof, postId, maxRounds:80, timeoutMs:45000}}),
+        delay(55000).then(() => { throw Error('Proof search timed out.'); })
+      ]);
+    } catch (e) {
+      await chrome.tabs.sendMessage(tab.id, {type:'ABORT'}).catch(() => {});
+      throw e;
+    }
     if (!found?.ok || !found.found) return {href: found?.href || url, shot:null};
     await delay(200);
     const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {format:'png'});
@@ -762,23 +773,26 @@ async function captureChipShot(token, chip, f) {
 }
 async function captureGiveawayProofs(token, draw) {
   const id = draw.giveawayId; if (!id) return;
-  await patch({picking:true, status:'Capturing proof screenshots for the winners tab…'});
+  await patch({status:'Capturing proof screenshots for the winners tab…'});
   await rememberGiveaway(id, {postUrls:postList(draw.form), seed:draw.seed, at:Date.now()});
   draw.proofs = draw.proofs || {};
   const winners = draw.slots.filter(Boolean);
+  // Only capture actions the winner actually did. Searching quotes for a red "quoted"
+  // chip walks the original post's whole quote list and made Pick look hung at the end.
+  const chipsFor = h => actionChips(h, draw.form, draw.buckets, draw.details[h], draw.proofs)
+    .filter(c => c.proof && c.handle && c.ok);
   let n = 0, total = 0;
-  for (const h of winners) {
-    const chips = actionChips(h, draw.form, draw.buckets, draw.details[h], draw.proofs).filter(c => c.proof && c.handle);
-    total += chips.length;
-  }
-  const cached = (await readProofCache()).giveaways.find(g => g.id === id)?.shots || {};
+  for (const h of winners) total += chipsFor(h).length;
+  const cachedGiveaway = (await readProofCache()).giveaways.find(g => g.id === id) || {};
+  const cached = cachedGiveaway.shots || {};
   for (const h of winners) {
     check(token);
     draw.proofs[h] = draw.proofs[h] || {};
-    const chips = actionChips(h, draw.form, draw.buckets, draw.details[h], draw.proofs).filter(c => c.proof && c.handle);
-    for (const chip of chips) {
+    for (const chip of chipsFor(h)) {
       check(token); n++;
-      if (cached[shotKey(h, chip)]) continue;
+      const key = shotKey(h, chip);
+      if (cached[key]) { await rememberGiveaway(id, {shotStatus:{[key]:'ready'}}); continue; }
+      await rememberGiveaway(id, {shotStatus:{[key]:'pending'}});
       await patch({status:`Capturing proof ${n}/${total} · @${h} · ${chip.label}…`});
       try {
         const got = await captureChipShot(token, chip, draw.form);
@@ -789,9 +803,11 @@ async function captureGiveawayProofs(token, draw) {
           draw.proofs[h][chip.proof] = {href: got.href, post: got.post};
           if (kind !== chip.proof) draw.proofs[h][kind] = {href: got.href, post: got.post};
         }
-        if (got?.shot) await rememberGiveaway(id, {shots:{[shotKey(h, chip)]: got.shot}});
+        if (got?.shot) await rememberGiveaway(id, {shots:{[key]: got.shot}, shotStatus:{[key]:'ready'}});
+        else await rememberGiveaway(id, {shotStatus:{[key]:'failed'}});
       } catch (e) {
         check(token);
+        await rememberGiveaway(id, {shotStatus:{[key]:'failed'}});
         await patch({status:`Proof capture skipped for @${h} (${e.message}). Winners are unchanged.`});
       }
     }
@@ -1025,10 +1041,72 @@ async function startRedraw(handle) {
   return launch('REDRAW', token => redraw(token,h));
 }
 
+const REVERIFY_LIST = {
+  like: {bucket:'liked', url: base => `${base}/likes`, mode:'likes'},
+  comment: {bucket:'commented', url: base => base, mode:'replies'},
+  repost: {bucket:'reposted', url: base => `${base}/retweets`, mode:'retweets'},
+  quote: {bucket:'quoted', url: base => `${base}/quotes`, mode:'quotes'},
+  repostOrQuote: {bucket:'repostOrQuote', url: base => `${base}/retweets`, mode:'retweets'},
+};
+async function reverifyChip(token, handle, kind) {
+  const draw = clone(state.draw);
+  if (!draw.slots.includes(handle)) throw Error(`@${handle} is not a current winner.`);
+  const spec = REVERIFY_LIST[kind];
+  if (!spec && kind !== 'follow') throw Error('That chip cannot be re-checked.');
+  await patch({picking:true, status:`Re-checking ${kind} for @${handle}…`});
+  let result;
+  if (kind === 'follow') {
+    const targets = Object.keys(draw.details[handle]?.follows || {});
+    const follows = targets.length ? await verifyFollowLive(token, handle, targets, draw.form) : {};
+    draw.details[handle].follows = {...(draw.details[handle].follows || {}), ...follows};
+    result = Object.values(follows).every(r => r.state === 'confirmed') ? {state:'confirmed'} : {state:'review', reason:'Follow re-check did not confirm every account'};
+  } else {
+    const scans = [];
+    for (const base of postList(draw.form)) {
+      const opts = spec.mode === 'replies' ? {postId:base.split('/').pop(), includeProbableSpam:true, preferAllReplies:true} : {};
+      const r = await attempt(token, spec.url(base), spec.mode, {want:[handle], maxIdleRounds:8, maxRounds:80, timeoutMs:VERIFY_SCAN_TIMEOUT_MS, progressLabel:`Re-check · ${kind}`, ...opts});
+      scans.push(r);
+      if ((r.res?.handles || []).includes(handle)) break;
+      if (kind === 'repostOrQuote') {
+        const q = await attempt(token, `${base}/quotes`, 'quotes', {want:[handle], maxIdleRounds:8, maxRounds:80, timeoutMs:VERIFY_SCAN_TIMEOUT_MS, progressLabel:'Re-check · quotes'});
+        scans.push(q);
+        if ((q.res?.handles || []).includes(handle)) break;
+      }
+    }
+    result = classify(handle, scans);
+    if (result.state === 'confirmed')
+      draw.buckets[spec.bucket] = [...new Set([...(draw.buckets[spec.bucket] || []), handle])];
+    if (draw.details[handle]?.rules?.[kind]) draw.details[handle].rules[kind] = result;
+  }
+  if (result.state === 'confirmed') {
+    draw.details[handle].verdict = verdictOf(draw.details[handle]);
+    const chips = actionChips(handle, draw.form, draw.buckets, draw.details[handle], draw.proofs);
+    const chip = chips.find(c => c.proof === kind && c.ok);
+    if (chip) {
+      try {
+        const got = await captureChipShot(token, chip, draw.form);
+        if (got?.shot && draw.giveawayId) await rememberGiveaway(draw.giveawayId, {shots:{[shotKey(handle, chip)]: got.shot}, shotStatus:{[shotKey(handle, chip)]:'ready'}});
+        if (got?.href) {
+          draw.proofs = draw.proofs || {}; draw.proofs[handle] = draw.proofs[handle] || {};
+          draw.proofs[handle][kind] = {href: got.href};
+        }
+      } catch (e) { check(token); }
+    }
+  }
+  const label = result.state === 'confirmed' ? 'confirmed' : result.state === 'failed' ? 'still not seen' : 'needs review';
+  await publishDraw(draw, {picking:false, status:`Re-check ${kind} for @${handle}: ${label}. Winner kept.`});
+}
+async function startReverify(handle, kind) {
+  if (job) throw Error('Already running. Use Stop first.');
+  const h = norm(handle);
+  if (!state.draw || !state.draw.slots.includes(h)) throw Error('Nothing to re-check: pick winners first.');
+  return launch('REVERIFY', token => reverifyChip(token, h, String(kind || '')));
+}
+
 // Message router. Only extension pages may control jobs; X content scripts may only report scans.
 chrome.runtime.onMessage.addListener((msg,sender,respond) => {
   if (sender.id !== chrome.runtime.id) return;
-  const commands = ['GET_STATE','SAVE_FORM','SET_SETTINGS','OPEN_PANEL','START','STOP','PICK','REDRAW','VERIFY_FOLLOW','RESET','DISMISS_LEGACY','PAGE_PROGRESS','PAGE_RESULT','ARM_PROOF','GET_ARMED_PROOF'];
+  const commands = ['GET_STATE','SAVE_FORM','SET_SETTINGS','OPEN_PANEL','START','STOP','PICK','REDRAW','VERIFY_FOLLOW','REVERIFY_CHIP','RESET','DISMISS_LEGACY','PAGE_PROGRESS','PAGE_RESULT','ARM_PROOF','GET_ARMED_PROOF'];
   if (!commands.includes(msg?.type)) return;
   (async () => {
     await ready;
@@ -1042,6 +1120,7 @@ chrome.runtime.onMessage.addListener((msg,sender,respond) => {
     if (msg.type==='START'||msg.type==='PICK') return start(msg.type,msg.form);
     if (msg.type==='REDRAW') return startRedraw(msg.handle);
     if (msg.type==='VERIFY_FOLLOW') return startVerify(msg.handle);
+    if (msg.type==='REVERIFY_CHIP') return startReverify(msg.handle, msg.kind);
     if (msg.type==='STOP') await stop();
     if (msg.type==='RESET') await reset();
     if (msg.type==='DISMISS_LEGACY') await patch({legacyBonusHandles:[]});

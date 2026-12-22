@@ -51,6 +51,12 @@ This version is about a more reliable Collect, plus a plain-English choice for c
 - **Clean winners card:** redraw history is not shown under the chips and winners area, so that card can be screenshotted.
 - **Copy / Download:** buttons on the winners tab make a polished image of the winner area, sized for posting on X.
 
+## V1.11
+- **Pick no longer stalls on quote tweets:** after winners are chosen, proof capture no longer searches the original post’s quotes list for people who did not quote, and quote/list proof searches stop after idle or a short timeout even if X’s “more pages” hints linger.
+- **Chip bottoms fully visible** on the winners card.
+- **Hover always answers:** a chip shows the cropped proof screenshot on hover, or a short note if capture has not finished or failed. Clicking a green chip still opens the link.
+- **Red chips re-check:** click a red chip (for example “quoted” when they did not quote) to re-verify that one check and update the chip. The winner is not removed.
+
 ## Limits
 - X controls what it shows. Lists can load slowly, be hidden, or be incomplete, and page layouts change.
 - Comment checks can count replies anywhere in the conversation, including nested replies, not only direct replies.

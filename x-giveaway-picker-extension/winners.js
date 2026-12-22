@@ -6,6 +6,7 @@ const $ = id => document.getElementById(id);
 let busy = false;
 let payloadCache = null;
 let proofShots = {};
+let proofStatus = {};
 
 // One <li> per winner: profile link, VERIFIED / NEEDS REVIEW badge, Redraw, and action chips.
 // V1.4: "Verify followage" at the end of an entry with a needs-review follow chip, plus last results.
@@ -49,14 +50,31 @@ function shotFor(h, chip) {
   const kind = chip.shotKind || chip.proof;
   return proofShots[`${h}:${kind}`] || proofShots[`${h}:${chip.proof}`] || null;
 }
+function previewNote(h, chip) {
+  const kind = chip.shotKind || chip.proof;
+  const st = proofStatus[`${h}:${kind}`] || proofStatus[`${h}:${chip.proof}`];
+  if (chip.ok === false) return 'No screenshot: this action was not seen. Click the chip to re-check it.';
+  if (st === 'pending') return 'Screenshot is still being captured.';
+  if (st === 'failed') return 'Screenshot capture failed.';
+  return 'Screenshot not ready yet.';
+}
 function bindChipPreview(el, h, chip) {
   el.addEventListener('mouseenter', () => {
     const shot = shotFor(h, chip);
     if (shot) showPreview(el, shot);
+    else showPreview(el, null, previewNote(h, chip));
   });
   el.addEventListener('mouseleave', hidePreview);
-  el.addEventListener('click', () => {
+  el.addEventListener('click', e => {
     hidePreview();
+    if (chip.ok === false && chip.handle && chip.proof) {
+      e.preventDefault();
+      $('status').textContent = `Re-checking ${chip.proof} for @${h}…`;
+      chrome.runtime.sendMessage({type:'REVERIFY_CHIP', handle:chip.handle, kind:chip.proof})
+        .then(res => { if (!res?.ok) $('status').textContent = res?.error || 'Re-check failed.'; })
+        .catch(err => { $('status').textContent = err.message || String(err); });
+      return;
+    }
     if (chip.handle && chip.proof) {
       chrome.runtime.sendMessage({type:'ARM_PROOF', handle:chip.handle, kind:chip.proof}).catch(() => {});
     }
@@ -75,6 +93,7 @@ function winnerItem(h, chips = [], detail) {
     chip.textContent = (c.review ? '⚠ ' : c.ok ? '✓ ' : '✗ ') + c.label;
     if (c.title) chip.title = c.title;
     if (c.href) {chip.href = c.href; chip.target = '_blank'; chip.rel = 'noreferrer';}
+    if (c.ok === false && c.proof) chip.title = (c.title ? c.title + ' · ' : '') + 'Click to re-check this action';
     if (c.proof) bindChipPreview(chip, h, c);
     box.append(chip);
   }
@@ -213,11 +232,12 @@ async function downloadWinnerImage() {
 }
 
 async function loadProofs(giveawayId) {
-  proofShots = {};
+  proofShots = {}; proofStatus = {};
   if (!giveawayId) return;
   const {zgProofCache} = await chrome.storage.local.get('zgProofCache');
   const g = (zgProofCache?.giveaways || []).find(x => x.id === giveawayId);
   proofShots = g?.shots || {};
+  proofStatus = g?.shotStatus || {};
 }
 
 async function load() {

@@ -524,6 +524,7 @@ function listModeFor(kind) {
 }
 async function findProof(opts) {
   aborted = false;
+  resetHook();
   const handle = String(opts.handle || '').toLowerCase();
   const kind = String(opts.kind || '');
   if (!/^[a-z0-9_]{1,15}$/.test(handle)) return {ok:false, error:'Invalid handle.'};
@@ -538,17 +539,34 @@ async function findProof(opts) {
     const postId = opts.postId || location.pathname.match(/\/status\/(\d+)/)?.[1];
     if (mode === 'replies' && opts.preferAllReplies !== false) await allReplies({spamClicks:0});
     const clicked = new Set();
+    const started = Date.now();
+    const budget = opts.timeoutMs || 45000;
+    const seen = new Set();
+    let idle = 0, recovers = 0;
+    // Same hang-fix idea as Collect/Pick: lingering GraphQL "more" hints must not keep
+    // a quotes/likes proof search scrolling after the visible list has stopped adding names.
+    // Count unique handles, not scrollHeight, because X virtualized lists keep changing height.
     for (let round = 0; round < (opts.maxRounds || 80); round++) {
       check();
+      if (Date.now() - started > budget) break;
       if (mode === 'replies') expandHidden({spamClicks:0}, clicked);
       const rows = readRows(mode, postId);
       const hit = rows.find(r => r.h === handle);
       if (hit) { el = hit.row; break; }
+      let grew = false;
+      for (const r of rows) if (r.h && !seen.has(r.h)) { seen.add(r.h); grew = true; }
+      idle = grew ? 0 : idle + 1;
       const sc = scroller();
-      const rowsNow = rows;
-      if (round > 2 && isAtBottom(sc) && !hook.moreAvailable) break;
-      scrollOnce(sc, rowsNow);
-      await wait(700);
+      if (round > 2 && idle >= 6) {
+        if ((hook.moreAvailable || hook.hasMoreThreads) && recovers < 3) {
+          recovers++; hook.moreAvailable = false; hook.hasMoreThreads = false;
+          stallRecover(sc); await wait(800); idle = 0; continue;
+        }
+        break;
+      }
+      if (round > 2 && isAtBottom(sc) && !hook.moreAvailable && idle >= 2) break;
+      scrollOnce(sc, rows);
+      await wait(650);
     }
     if (el && (kind === 'quote' || kind === 'comment')) href = tweetHref(el, handle) || href;
     else if (kind === 'like') href = `${href.split('?')[0].replace(/\/$/, '')}`.replace(/\/likes$/, '') + '/likes';
@@ -576,7 +594,7 @@ async function maybeHighlightFromPage() {
   try { armed = (await chrome.runtime.sendMessage({type:'GET_ARMED_PROOF'}))?.proof || null; } catch {}
   const spec = fromHash || (armed && pageMatchesProof(armed.kind) ? armed : null);
   if (!spec?.handle || !spec?.kind) return;
-  try { await findProof({handle: spec.handle, kind: spec.kind, postId: spec.postId, maxRounds: 100}); } catch {}
+  try { await findProof({handle: spec.handle, kind: spec.kind, postId: spec.postId, maxRounds: 80, timeoutMs: 45000}); } catch {}
 }
 chrome.runtime.onMessage.addListener((msg,sender,reply)=>{
   if(sender.id!==chrome.runtime.id) return;
