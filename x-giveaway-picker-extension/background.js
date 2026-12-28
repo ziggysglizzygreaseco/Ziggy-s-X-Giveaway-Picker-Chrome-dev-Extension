@@ -21,11 +21,31 @@ const LEGACY_FORM_KEYS = ['bonusFollows','mainAccount','bonusHandles','bonusDraf
 let state, writeQueue = Promise.resolve(), job = null, stopFlag = false;
 
 const norm = h => String(h || '').trim().replace(/^@+/, '').toLowerCase();
-const valid = h => /^[a-z0-9_]{1,15}$/.test(h);
+const PROTO_HANDLE_KEYS = new Set(['__proto__','prototype','constructor','tostring','valueof','hasownproperty','isprototypeof','propertyisenumerable','tolocalestring']);
+const valid = h => /^[a-z0-9_]{1,15}$/.test(h) && !PROTO_HANDLE_KEYS.has(h);
 const delay = ms => new Promise(r => setTimeout(r, ms));
 const panelUrl = () => chrome.runtime.getURL('panel.html');
 const isFollowScan = mode => ['following','profileFollow','postCounts'].includes(mode);
 const clone = v => JSON.parse(JSON.stringify(v));
+const X_HOSTS = new Set(['x.com','www.x.com','mobile.x.com','twitter.com','www.twitter.com','mobile.twitter.com']);
+const hasOwn = (obj, key) => !!obj && Object.prototype.hasOwnProperty.call(obj, key);
+const emptyMap = () => Object.create(null);
+const scanHandles = res => [...new Set((res?.handles || []).map(norm).filter(valid))];
+function safeXHref(href) {
+  try {
+    const raw = String(href || '').trim();
+    if (!raw) return null;
+    const u = new URL(raw, 'https://x.com');
+    if (u.protocol !== 'https:' || !X_HOSTS.has(u.hostname.toLowerCase())) return null;
+    return u.href;
+  } catch { return null; }
+}
+function isXPageUrl(url) {
+  try {
+    const u = new URL(String(url || ''));
+    return u.protocol === 'https:' && X_HOSTS.has(u.hostname.toLowerCase());
+  } catch { return false; }
+}
 
 /*
  * V0.9 -> V1.0 migration of the removed "bonus point follows" feature. Non-destructive:
@@ -94,6 +114,7 @@ function cleanForm(raw) {
   const ex = Array.isArray(raw?.excludeHandles) ? raw.excludeHandles : (raw?.excludeHandle ? [raw.excludeHandle] : []);
   f.excludeHandles = [...new Set(ex.map(norm).filter(valid))];
   delete f.excludeHandle;
+  f.seedText = String(raw?.seedText ?? f.seedText ?? '').trim();
   f.winnerCount = Math.max(1, Math.min(50, Number.parseInt(f.winnerCount,10) || 1));
   f.sweeps = Math.max(1, Math.min(3, Number.parseInt(f.sweeps,10) || 2)); // Collect sweeps 1–3, default 2
   // V1.8: one of Repost / Quote / Repost or Quote (or off). Migrate older saved shapes.
@@ -286,20 +307,23 @@ function listHref(base, kind, h) {
   return base;
 }
 function chipProof(h, kind, f, proofs) {
-  const rec = proofs?.[h]?.[kind];
-  if (rec?.href) return rec.href.includes('#') ? rec.href : rec.href + (kind === 'quote' || kind === 'comment' ? '' : proofHash(kind, h));
+  const rec = hasOwn(proofs, h) ? proofs[h]?.[kind] : null;
+  if (rec?.href) {
+    const href = safeXHref(rec.href);
+    if (href) return href.includes('#') ? href : href + (kind === 'quote' || kind === 'comment' ? '' : proofHash(kind, h));
+  }
   const posts = postList(f);
   const base = rec?.post || posts[0] || tryPostBase(f.postUrl);
   if (kind === 'repostOrQuote') {
-    if (proofs?.[h]?.quote) return chipProof(h, 'quote', f, proofs);
-    if (proofs?.[h]?.repost) return chipProof(h, 'repost', f, proofs);
+    if (hasOwn(proofs, h) && proofs[h]?.quote) return chipProof(h, 'quote', f, proofs);
+    if (hasOwn(proofs, h) && proofs[h]?.repost) return chipProof(h, 'repost', f, proofs);
   }
   return listHref(base, kind === 'repostOrQuote' && (f.repostMode === 'quote' || f.requireQuote) ? 'quote' : kind, h);
 }
 function actionChips(h,f,b,detail,proofs) {
   const chips = [], base = (postList(f)[0] || tryPostBase(f.postUrl)), rules = detail?.rules || {};
   const add = (chip, kind) => {
-    if (kind) { chip.proof = kind; chip.handle = h; chip.href = chip.href || chipProof(h, kind, f, proofs); }
+    if (kind) { chip.proof = kind; chip.handle = h; chip.href = safeXHref(chip.href || chipProof(h, kind, f, proofs)); }
     chips.push(chip);
   };
   for (const [t,r] of Object.entries(detail?.follows || {})) {
@@ -349,7 +373,7 @@ async function collect(token,f) {
   const posts = postList(f);
   if (!posts.length) throw Error('Enter a valid X post link.');
   const multi = posts.length > 1;
-  const buckets = {}, followHints = {}, diagnostics = {};
+  const buckets = {}, followHints = emptyMap(), diagnostics = {};
   const postBuckets = Object.fromEntries(posts.map(u => [u, {}]));
   let sweep = 1;
   /*
@@ -393,7 +417,7 @@ async function collect(token,f) {
       async function scan(key,url,mode,opts={}) {
         check(token); await patch({status:`${tag} · Collecting ${mode}…`});
         const res = await page(token,url,mode,opts); check(token);
-        const fresh = [...new Set(res.handles.map(norm).filter(valid))];
+        const fresh = scanHandles(res);
         const before = multi ? (buckets[key] || []).length : 0;
         absorb(multi ? local : buckets, entry, key, fresh, res.diagnostics);
         if (multi) {
@@ -428,7 +452,7 @@ async function collect(token,f) {
       await patch({status:`Comments-only: reading @${target}'s followers (best effort)…`});
       const res = await page(token,`https://x.com/${target}/followers`,'followers',{want:pool(buckets,f),maxIdleRounds:30,maxRounds:1500});
       check(token); diagnostics[`followers:${target}`] = res.diagnostics;
-      followHints[target] = res.handles;
+      followHints[target] = scanHandles(res);
       await patch({followHints:{...followHints},diagnostics:{...diagnostics}});
     }
   }
@@ -534,7 +558,7 @@ function coverageReport(buckets,f,counts,error='',reasons={},attempts=0) {
  * Not seen / incomplete / timed out => 'review' (never a disqualification, never "confirmed").
  */
 async function verifyFollowLive(token,candidate,targets,f) {
-  const follows = {}, authors = [...new Set(postList(f).map(postAuthor).filter(Boolean))];
+  const follows = emptyMap(), authors = [...new Set(postList(f).map(postAuthor).filter(Boolean))];
   const status = text => patch({status:`Second pass · @${candidate}: ${text}`});
   const wanted = authors.filter(a => targets.includes(a));
   if (wanted.length) {
@@ -546,16 +570,16 @@ async function verifyFollowLive(token,candidate,targets,f) {
         await status(`@${author} confirmed via profile “Follows you”.`);
       }
     }
-    const missed = wanted.filter(a => !follows[a]);
+    const missed = wanted.filter(a => !hasOwn(follows, a));
     if (missed.length) await status(`profile did not confirm ${missed.map(a=>'@'+a).join(', ')}; checking their Following list.`);
   }
-  const unresolved = targets.filter(t => !follows[t]);
+  const unresolved = targets.filter(t => !hasOwn(follows, t));
   if (unresolved.length) {
     await status(`scanning Following list for ${unresolved.map(t=>'@'+t).join(', ')}…`);
     const r = await attempt(token,`https://x.com/${candidate}/following`,'following',
       {want:unresolved,maxIdleRounds:12,maxRounds:800,progressLabel:`Second pass · @${candidate} · following list`});
     for (const t of unresolved) {
-      if (r.res?.handles.includes(t)) follows[t] = {state:'confirmed', path:'following-list'};
+      if (scanHandles(r.res).includes(t)) follows[t] = {state:'confirmed', path:'following-list'};
       else follows[t] = {state:'review', reason: r.error ? `Following check failed: ${r.error}`
         : r.res?.diagnostics?.capped ? 'Following list hit the scan safety cap'
         : `Not seen in @${candidate}'s Following list (X lists can be incomplete)`};
@@ -572,7 +596,7 @@ async function attempt(token,url,mode,options) {
 // A fresh list is "complete" only if it loaded rows and ended without cap/error.
 const scanComplete = r => !!(r.res && !r.res.diagnostics?.capped && (r.res.diagnostics?.rowsSeen || 0) > 0);
 function classify(h,scans) {
-  if (scans.some(r => (r.res?.handles||[]).includes(h))) return {state:'confirmed'};
+  if (scans.some(r => scanHandles(r.res).includes(h))) return {state:'confirmed'};
   if (scans.every(scanComplete)) return {state:'failed', reason:'Not seen in a fresh, completed list (removed or never did it)'};
   const why = scans.map(r => r.error || (r.res?.diagnostics?.capped ? 'scan safety cap' : (r.res ? 'list empty/unavailable' : ''))).filter(Boolean);
   return {state:'review', reason:`Live list incomplete: ${why.join('; ') || 'not seen'}`};
@@ -585,8 +609,8 @@ function classify(h,scans) {
  * Returns per handle {verdict:'verified'|'review'|'failed', rules, follows}.
  */
 async function secondPass(token,f,handles) {
-  const posts = postList(f), out = {};
-  for (const h of handles) out[h] = {rules:{}, follows:{}};
+  const posts = postList(f), out = emptyMap();
+  for (const h of handles) out[h] = {rules:emptyMap(), follows:emptyMap()};
   const label = handles.map(h=>'@'+h).join(', ');
   const scan = async (url,mode,want,opts={}) => {
     await patch({status:`Second pass: live ${mode} check for ${want.map(h=>'@'+h).join(', ')}…`});
@@ -598,7 +622,7 @@ async function secondPass(token,f,handles) {
     for (const base of posts) {
       if (!left.length) break;
       const r = await scan(`${base}/likes`,'likes',left);
-      scans.push(r); left = left.filter(h => !r.res?.handles.includes(h));
+      scans.push(r); left = left.filter(h => !scanHandles(r.res).includes(h));
     }
     for (const h of handles) out[h].rules.like = classify(h,scans);
   }
@@ -607,7 +631,7 @@ async function secondPass(token,f,handles) {
     for (const base of posts) {
       if (!left.length) break;
       const r = await scan(urlOf(base),mode,left,optsOf(base));
-      scans.push(r); left = left.filter(h => !(r.res?.handles||[]).includes(h));
+      scans.push(r); left = left.filter(h => !scanHandles(r.res).includes(h));
     }
     for (const h of handles) out[h].rules[key] = classify(h,scans);
   };
@@ -619,10 +643,10 @@ async function secondPass(token,f,handles) {
       if (!left.length) break;
       const r = await scan(`${base}/retweets`,'retweets',left);
       scans.push(r);
-      const still = left.filter(h => !(r.res?.handles||[]).includes(h));
+      const still = left.filter(h => !scanHandles(r.res).includes(h));
       if (still.length) {
         const q = await scan(`${base}/quotes`,'quotes',still);
-        scans.push(q); left = still.filter(h => !(q.res?.handles||[]).includes(h));
+        scans.push(q); left = still.filter(h => !scanHandles(q.res).includes(h));
       } else left = [];
     }
     for (const h of handles) out[h].rules.repostOrQuote = classify(h,scans);
@@ -658,7 +682,7 @@ function nextCandidate(draw) {
 
 // Persist the draw and publish winners/chips (picker + celebration tab read these).
 async function publishDraw(draw,extra={}) {
-  const winners = draw.slots.filter(Boolean), winnerChips = {}, winnerDetails = {};
+  const winners = draw.slots.filter(Boolean), winnerChips = emptyMap(), winnerDetails = emptyMap();
   for (const h of winners) {
     winnerDetails[h] = draw.details[h];
     winnerChips[h] = actionChips(h,draw.form,draw.buckets,draw.details[h],draw.proofs);
@@ -675,31 +699,75 @@ async function publishDraw(draw,extra={}) {
  * Cached only for the last three giveaways whose winners were picked (redraws stay on the same giveaway). */
 let proofRun = 0, armedProof = null;
 const shotKey = (h, chip) => `${h}:${chip.shotKind || chip.proof}`;
-async function readProofCache() {
-  const saved = await chrome.storage.local.get('zgProofCache');
-  const cache = saved.zgProofCache && Array.isArray(saved.zgProofCache.giveaways) ? saved.zgProofCache : {giveaways:[]};
-  cache.giveaways = cache.giveaways.filter(g => g && g.id).slice(-PROOF_CACHE_LIMIT);
-  return cache;
+const proofGiveawayKey = id => `zgProof:${id}`;
+async function readProofIndex() {
+  const saved = await chrome.storage.local.get(['zgProofIndex', 'zgProofCache']);
+  let ids = Array.isArray(saved.zgProofIndex?.ids) ? saved.zgProofIndex.ids.filter(Boolean) : [];
+  if (!ids.length && Array.isArray(saved.zgProofCache?.giveaways)) {
+    const giveaways = saved.zgProofCache.giveaways.filter(g => g && g.id).slice(-PROOF_CACHE_LIMIT);
+    const payload = {zgProofIndex:{ids:giveaways.map(g => g.id)}};
+    for (const g of giveaways) payload[proofGiveawayKey(g.id)] = g;
+    await chrome.storage.local.set(payload);
+    await chrome.storage.local.remove('zgProofCache');
+    ids = payload.zgProofIndex.ids;
+  }
+  return ids.slice(-PROOF_CACHE_LIMIT);
 }
-async function writeProofCache(cache) {
-  cache.giveaways = (cache.giveaways || []).filter(g => g && g.id).slice(-PROOF_CACHE_LIMIT);
-  await chrome.storage.local.set({zgProofCache:cache});
+async function readGiveawayProofs(id) {
+  if (!id) return {id, shots:{}, shotStatus:{}};
+  const key = proofGiveawayKey(id);
+  const saved = await chrome.storage.local.get(key);
+  const rec = saved[key];
+  return rec && rec.id === id ? rec : {id, shots:{}, shotStatus:{}};
 }
 async function rememberGiveaway(id, extra={}) {
   if (!id) return;
-  const cache = await readProofCache();
-  const i = cache.giveaways.findIndex(g => g.id === id);
-  if (i >= 0) cache.giveaways[i] = {...cache.giveaways[i], ...extra, id,
-    shots:{...(cache.giveaways[i].shots||{}), ...(extra.shots||{})},
-    shotStatus:{...(cache.giveaways[i].shotStatus||{}), ...(extra.shotStatus||{})}};
-  else {
-    cache.giveaways.push({id, at:Date.now(), shots:{}, shotStatus:{}, ...extra});
-    while (cache.giveaways.length > PROOF_CACHE_LIMIT) cache.giveaways.shift();
+  const ids = await readProofIndex();
+  const current = await readGiveawayProofs(id);
+  const next = {...current, ...extra, id,
+    shots:{...(current.shots || {}), ...(extra.shots || {})},
+    shotStatus:{...(current.shotStatus || {}), ...(extra.shotStatus || {})}};
+  const kept = ids.includes(id) ? ids : [...ids, id];
+  const drop = kept.length > PROOF_CACHE_LIMIT ? kept.slice(0, kept.length - PROOF_CACHE_LIMIT) : [];
+  const index = kept.slice(-PROOF_CACHE_LIMIT);
+  await chrome.storage.local.set({[proofGiveawayKey(id)]: next, zgProofIndex:{ids:index}});
+  if (drop.length) await chrome.storage.local.remove(drop.map(proofGiveawayKey));
+}
+async function setArmedProof(proof) {
+  armedProof = proof;
+  try { await chrome.storage.session.set({zgArmedProof: proof}); } catch {}
+}
+async function readArmedProof() {
+  let proof = armedProof;
+  if (!proof) {
+    try { proof = (await chrome.storage.session.get('zgArmedProof')).zgArmedProof || null; } catch { proof = null; }
   }
-  await writeProofCache(cache);
+  if (!proof || Date.now() - proof.at >= 120000) return null;
+  armedProof = proof;
+  return proof;
+}
+async function clearArmedProof() {
+  armedProof = null;
+  try { await chrome.storage.session.remove('zgArmedProof'); } catch {}
+}
+function armedProofMatchesUrl(proof, url) {
+  try {
+    const u = new URL(String(url || ''));
+    if (u.protocol !== 'https:' || !X_HOSTS.has(u.hostname.toLowerCase())) return false;
+    const path = u.pathname.toLowerCase();
+    const handle = String(proof.handle || '').toLowerCase();
+    const postId = proof.postId ? String(proof.postId) : '';
+    if (proof.kind === 'follow') return path === `/${handle}` || path === `/${handle}/`;
+    if (!postId || !path.includes(`/status/${postId}`)) return false;
+    if (proof.kind === 'like') return /\/likes\/?$/.test(path);
+    if (proof.kind === 'repost' || proof.kind === 'repostOrQuote') return /\/(retweets|quotes)\/?$/.test(path);
+    if (proof.kind === 'quote') return /\/status\/\d+(\/quotes)?\/?$/.test(path);
+    if (proof.kind === 'comment') return /\/status\/\d+\/?$/.test(path);
+    return false;
+  } catch { return false; }
 }
 function proofPageUrl(chip, f) {
-  const href = String(chip.href || '').split('#')[0];
+  const href = String(safeXHref(chip.href) || '').split('#')[0];
   if (chip.proof === 'follow') return `https://x.com/${chip.handle}`;
   if (chip.proof === 'quote' && /\/status\/\d+$/.test(href) && !href.endsWith('/quotes')) return href;
   if (chip.proof === 'comment' && /\/status\/\d+$/.test(href) && href !== (postList(f)[0] || '')) return href;
@@ -722,6 +790,13 @@ async function captureVisibleTabPng(windowId) {
     }
   }
   throw last;
+}
+async function assertGiveawayTabVisible(tabId, windowId) {
+  const live = await chrome.tabs.get(tabId);
+  if (!isXPageUrl(live.url)) throw Error('Proof tab is not on X.');
+  const [active] = await chrome.tabs.query({active:true, windowId});
+  if (!active || active.id !== tabId) throw Error('The giveaway tab is not the visible tab.');
+  if (!isXPageUrl(active.url)) throw Error('The visible tab is not the giveaway tab.');
 }
 async function cropShot(dataUrl, rect) {
   const res = await fetch(dataUrl);
@@ -758,7 +833,7 @@ async function captureChipShot(token, chip, f) {
       await chrome.scripting.executeScript({target:{tabId:tab.id}, files:['page-hook.js'], world:'MAIN'}).catch(()=>{});
       await chrome.scripting.executeScript({target:{tabId:tab.id}, files:['content.js']});
     }
-    const postId = (postList(f)[0] || '').split('/').pop();
+    const postId = String(url).match(/\/status\/(\d+)/)?.[1] || (postList(f)[0] || '').split('/').pop();
     let found;
     try {
       found = await Promise.race([
@@ -778,11 +853,13 @@ async function captureChipShot(token, chip, f) {
     // unless the extension has <all_urls> (host access to x.com alone is not enough).
     await chrome.tabs.update(tab.id, {active:true});
     if (tab.windowId != null) await chrome.windows.update(tab.windowId, {focused:true}).catch(() => {});
+    await assertGiveawayTabVisible(tab.id, tab.windowId);
     const dataUrl = await captureVisibleTabPng(tab.windowId);
     const shot = await cropShot(dataUrl, found.rect);
-    let href = found.href || url;
+    let href = safeXHref(found.href) || safeXHref(url) || url;
     if (chip.proof === 'like' || chip.proof === 'repost' || chip.proof === 'repostOrQuote' || chip.proof === 'follow')
-      href = (chip.proof === 'follow' ? `https://x.com/${chip.handle}` : url.split('#')[0]) + proofHash(chip.proof, chip.handle);
+      href = (chip.proof === 'follow' ? `https://x.com/${chip.handle}` : String(safeXHref(url) || url).split('#')[0]) + proofHash(chip.proof, chip.handle);
+    href = safeXHref(href) || href;
     return {href, shot, post: postList(f)[0]};
   } finally {
     token.tabs.delete(tab.id);
@@ -802,11 +879,11 @@ async function captureGiveawayProofs(token, draw) {
     .filter(c => c.proof && c.handle && c.ok);
   let n = 0, total = 0;
   for (const h of winners) total += chipsFor(h).length;
-  const cachedGiveaway = (await readProofCache()).giveaways.find(g => g.id === id) || {};
+  const cachedGiveaway = await readGiveawayProofs(id);
   const cached = cachedGiveaway.shots || {};
   for (const h of winners) {
     check(token);
-    draw.proofs[h] = draw.proofs[h] || {};
+    draw.proofs[h] = draw.proofs[h] || emptyMap();
     for (const chip of chipsFor(h)) {
       check(token); n++;
       const key = shotKey(h, chip);
@@ -816,11 +893,14 @@ async function captureGiveawayProofs(token, draw) {
       try {
         const got = await captureChipShot(token, chip, draw.form);
         if (got?.href) {
-          const kind = chip.proof === 'repostOrQuote'
-            ? (draw.buckets?.quoted || []).includes(h) && !(draw.buckets?.reposted || []).includes(h) ? 'quote' : 'repost'
-            : chip.proof;
-          draw.proofs[h][chip.proof] = {href: got.href, post: got.post};
-          if (kind !== chip.proof) draw.proofs[h][kind] = {href: got.href, post: got.post};
+          const href = safeXHref(got.href);
+          if (href) {
+            const kind = chip.proof === 'repostOrQuote'
+              ? (draw.buckets?.quoted || []).includes(h) && !(draw.buckets?.reposted || []).includes(h) ? 'quote' : 'repost'
+              : chip.proof;
+            draw.proofs[h][chip.proof] = {href, post: got.post};
+            if (kind !== chip.proof) draw.proofs[h][kind] = {href, post: got.post};
+          }
         }
         if (got?.shot) await rememberGiveaway(id, {shots:{[key]: got.shot}, shotStatus:{[key]:'ready'}});
         else await rememberGiveaway(id, {shotStatus:{[key]:'failed'}});
@@ -877,13 +957,15 @@ async function pick(token,f) {
     if (want[k] && !had[k]) throw Error('New engagement rule enabled: collect again first.');
   }
   const candidates = pool(b,f); if (!candidates.length) throw Error('No stored candidates. Collect first.');
-  let seed = Number(f.seedText);
-  if (f.seedText === '' || !Number.isSafeInteger(seed)) seed = crypto.getRandomValues(new Uint32Array(1))[0];
+  const seedText = String(f.seedText ?? '').trim();
+  f.seedText = seedText;
+  let seed = Number(seedText);
+  if (seedText === '' || !Number.isSafeInteger(seed)) seed = crypto.getRandomValues(new Uint32Array(1))[0];
   f.seedText = String(seed);
   // Draw snapshot: rules, collected lists and seeded order are frozen for later redraws.
   const draw = {form:clone(f), seed, buckets:clone(b), order:seededOrder(candidates,seed), cursor:0,
-    slots:Array(f.winnerCount).fill(null), discarded:[], rejected:[], details:{}, log:[],
-    giveawayId:crypto.randomUUID(), proofs:{}};
+    slots:Array(f.winnerCount).fill(null), discarded:[], rejected:[], details:emptyMap(), log:[],
+    giveawayId:crypto.randomUUID(), proofs:emptyMap()};
   await patch({form:f,seed,winners:[],winnerChips:{},winnerDetails:{},draw:null,verificationLog:[],status:'Picking provisional winners…'});
   await chrome.storage.local.remove('zgWinners');
   await fillSlots(token,draw);
@@ -1085,11 +1167,11 @@ async function reverifyChip(token, handle, kind) {
       const opts = spec.mode === 'replies' ? {postId:base.split('/').pop(), includeProbableSpam:true, preferAllReplies:true} : {};
       const r = await attempt(token, spec.url(base), spec.mode, {want:[handle], maxIdleRounds:8, maxRounds:80, timeoutMs:VERIFY_SCAN_TIMEOUT_MS, progressLabel:`Re-check · ${kind}`, ...opts});
       scans.push(r);
-      if ((r.res?.handles || []).includes(handle)) break;
+      if (scanHandles(r.res).includes(handle)) break;
       if (kind === 'repostOrQuote') {
         const q = await attempt(token, `${base}/quotes`, 'quotes', {want:[handle], maxIdleRounds:8, maxRounds:80, timeoutMs:VERIFY_SCAN_TIMEOUT_MS, progressLabel:'Re-check · quotes'});
         scans.push(q);
-        if ((q.res?.handles || []).includes(handle)) break;
+        if (scanHandles(q.res).includes(handle)) break;
       }
     }
     result = classify(handle, scans);
@@ -1106,8 +1188,11 @@ async function reverifyChip(token, handle, kind) {
         const got = await captureChipShot(token, chip, draw.form);
         if (got?.shot && draw.giveawayId) await rememberGiveaway(draw.giveawayId, {shots:{[shotKey(handle, chip)]: got.shot}, shotStatus:{[shotKey(handle, chip)]:'ready'}});
         if (got?.href) {
-          draw.proofs = draw.proofs || {}; draw.proofs[handle] = draw.proofs[handle] || {};
-          draw.proofs[handle][kind] = {href: got.href};
+          const href = safeXHref(got.href);
+          if (href) {
+            draw.proofs = draw.proofs || emptyMap(); draw.proofs[handle] = draw.proofs[handle] || emptyMap();
+            draw.proofs[handle][kind] = {href};
+          }
         }
       } catch (e) { check(token); }
     }
@@ -1131,8 +1216,19 @@ chrome.runtime.onMessage.addListener((msg,sender,respond) => {
     await ready;
     if (sender.tab && !String(sender.url||'').startsWith(chrome.runtime.getURL('')) && !['PAGE_PROGRESS','PAGE_RESULT','GET_ARMED_PROOF'].includes(msg.type)) throw Error('Untrusted command source.');
     if (msg.type==='GET_STATE') {await writeQueue; return {ok:true,state};}
-    if (msg.type==='ARM_PROOF') {armedProof = {handle:norm(msg.handle), kind:String(msg.kind||''), postId:msg.postId||null, at:Date.now()}; return {ok:true};}
-    if (msg.type==='GET_ARMED_PROOF') {return {ok:true, proof: armedProof && Date.now() - armedProof.at < 120000 ? armedProof : null};}
+    if (msg.type==='ARM_PROOF') {
+      const handle = norm(msg.handle);
+      if (!valid(handle)) throw Error('Invalid handle.');
+      await setArmedProof({handle, kind:String(msg.kind||''), postId:msg.postId ? String(msg.postId) : null, at:Date.now()});
+      return {ok:true};
+    }
+    if (msg.type==='GET_ARMED_PROOF') {
+      const proof = await readArmedProof();
+      const tabUrl = sender.tab?.url || sender.url || '';
+      if (!proof || !armedProofMatchesUrl(proof, tabUrl)) return {ok:true, proof:null};
+      await clearArmedProof();
+      return {ok:true, proof};
+    }
     if (msg.type==='SAVE_FORM') {if (job) throw Error('Stop before editing rules.'); await patch({form:cleanForm(msg.form)});}
     if (msg.type==='SET_SETTINGS') {await patch({separateTab:!!msg.separateTab}); if (state.separateTab) await openPanel(true,true);}
     if (msg.type==='OPEN_PANEL') await openPanel(msg.focus!==false, msg.focus!==false);
@@ -1154,4 +1250,4 @@ chrome.tabs.onRemoved.addListener(id => {
   job?.pending.get(id)?.reject(Error('Collection tab was closed. Saved completed pools retained.'));
 });
 
-globalThis.__zgTest = {pool, repostModeOK, engagementOK, excluded, cleanForm, postBase, postList, seededOrder, followageResults, verdictOf, classify, actionChips, chipProof, listHref, PROOF_CACHE_LIMIT};
+globalThis.__zgTest = {pool, repostModeOK, engagementOK, excluded, cleanForm, postBase, postList, seededOrder, followageResults, verdictOf, classify, actionChips, chipProof, listHref, PROOF_CACHE_LIMIT, valid, safeXHref, scanHandles, armedProofMatchesUrl};

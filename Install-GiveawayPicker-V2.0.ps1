@@ -259,6 +259,45 @@ function Test-IsGiveawayManifest {
     }
 }
 
+function Test-ProtectedUserFolder {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $true }
+    $full = (Get-FullPathSafe $Path).TrimEnd('\')
+    if ($full -match '^[A-Za-z]:$') { return $true }
+    $protected = @(
+        $env:USERPROFILE,
+        (Join-Path $env:USERPROFILE 'Desktop'),
+        (Join-Path $env:USERPROFILE 'Downloads'),
+        (Join-Path $env:USERPROFILE 'Documents'),
+        (Join-Path $env:USERPROFILE 'Pictures'),
+        (Join-Path $env:USERPROFILE 'Videos'),
+        (Join-Path $env:USERPROFILE 'Music'),
+        (Join-Path $env:USERPROFILE 'OneDrive'),
+        $env:LOCALAPPDATA,
+        $env:APPDATA,
+        ${env:ProgramFiles},
+        ${env:ProgramFiles(x86)},
+        $env:SystemRoot,
+        (Join-Path $env:LOCALAPPDATA 'Google'),
+        (Join-Path $env:LOCALAPPDATA 'Google\Chrome'),
+        (Join-Path $env:LOCALAPPDATA 'Google\Chrome\User Data')
+    )
+    foreach ($item in $protected) {
+        if ($item -and (Test-SamePath $full $item)) { return $true }
+    }
+    return $false
+}
+
+function Test-DedicatedGiveawayFolder {
+    param([string]$Folder)
+    if ([string]::IsNullOrWhiteSpace($Folder)) { return $false }
+    if (-not (Test-Path -LiteralPath $Folder)) { return $false }
+    $full = Get-FullPathSafe $Folder
+    if (Test-ProtectedUserFolder $full) { return $false }
+    if ((Split-Path -Leaf $full) -ne $ExtensionFolderName) { return $false }
+    return (Test-IsGiveawayManifest (Join-Path $full 'manifest.json'))
+}
+
 function Get-CommonGiveawayFolders {
     $roots = @(
         $env:USERPROFILE,
@@ -266,22 +305,20 @@ function Get-CommonGiveawayFolders {
         (Join-Path $env:USERPROFILE 'Documents'),
         (Join-Path $env:USERPROFILE 'Desktop'),
         $env:LOCALAPPDATA,
-        (Join-Path $env:LOCALAPPDATA 'ZiggyGiveawayPicker')
+        (Join-Path $env:LOCALAPPDATA 'ZiggyGiveawayPicker'),
+        (Join-Path $env:LOCALAPPDATA 'ZiggyGiveawayPicker-V2.0')
     ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
 
     $hits = New-Object System.Collections.Generic.List[string]
     foreach ($root in $roots) {
         $direct = Join-Path $root $ExtensionFolderName
-        if (Test-IsGiveawayManifest (Join-Path $direct 'manifest.json')) {
+        if (Test-DedicatedGiveawayFolder $direct) {
             $hits.Add((Get-FullPathSafe $direct)) | Out-Null
         }
         Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue | ForEach-Object {
             $nested = Join-Path $_.FullName $ExtensionFolderName
-            if (Test-IsGiveawayManifest (Join-Path $nested 'manifest.json')) {
+            if (Test-DedicatedGiveawayFolder $nested) {
                 $hits.Add((Get-FullPathSafe $nested)) | Out-Null
-            }
-            if (Test-IsGiveawayManifest (Join-Path $_.FullName 'manifest.json')) {
-                $hits.Add((Get-FullPathSafe $_.FullName)) | Out-Null
             }
         }
     }
@@ -375,15 +412,21 @@ function Resolve-GiveawaySource {
 function Install-GiveawayFiles {
     param([string]$Source, [string]$DestinationRoot)
     Write-Log ("Copying V2.0 files from {0} to {1}" -f $Source, $DestinationRoot)
-    if (Test-Path -LiteralPath $DestinationRoot) {
-        try {
-            Remove-Item -LiteralPath $DestinationRoot -Recurse -Force
-        } catch {
-            throw ("Could not replace install folder {0} while Chrome is open: {1}" -f $DestinationRoot, $_.Exception.Message)
-        }
+    if (Test-ProtectedUserFolder $DestinationRoot) {
+        Write-Log ("Install parent is a protected user folder. Only the dedicated {0} child will be replaced: {1}" -f $ExtensionFolderName, $DestinationRoot)
     }
     New-Item -ItemType Directory -Path $DestinationRoot -Force | Out-Null
     $target = Join-Path $DestinationRoot $ExtensionFolderName
+    if (Test-Path -LiteralPath $target) {
+        if (-not (Test-DedicatedGiveawayFolder $target)) {
+            throw ("Refusing to replace {0}; it is not the dedicated Giveaway Picker folder." -f $target)
+        }
+        try {
+            Remove-Item -LiteralPath $target -Recurse -Force
+        } catch {
+            throw ("Could not replace extension folder {0} while Chrome is open: {1}" -f $target, $_.Exception.Message)
+        }
+    }
     Copy-Item -LiteralPath $Source -Destination $target -Recurse -Force
     $manifest = Read-JsonFile (Join-Path $target 'manifest.json')
     $version = [string](Get-NoteProperty $manifest 'version')
@@ -456,8 +499,12 @@ function Remove-OldGiveawayFolder {
         Write-Log ("Leaving Chrome profile folder in place: {0}" -f $full)
         return
     }
-    if (-not (Test-IsGiveawayManifest (Join-Path $full 'manifest.json'))) {
-        Write-Log ("Not deleting {0}; manifest is not {1}." -f $full, $ExtensionName)
+    if (Test-ProtectedUserFolder $full) {
+        Write-Log ("Not deleting protected user folder: {0}" -f $full)
+        return
+    }
+    if (-not (Test-DedicatedGiveawayFolder $full)) {
+        Write-Log ("Not deleting {0}; only the dedicated {1} folder is replaced." -f $full, $ExtensionFolderName)
         return
     }
     try {
@@ -815,28 +862,49 @@ public static class GiveawayChromeUi
     public static string[] DescribeWindows()
     {
         List<string> lines = new List<string>();
+        int other = 0;
         foreach (IntPtr hWnd in TopWindows())
         {
-            string title = WindowTitle(hWnd);
-            if (string.IsNullOrWhiteSpace(title)) continue;
+            string cls = WindowClass(hWnd);
             uint pid;
             GetWindowThreadProcessId(hWnd, out pid);
-            lines.Add(WindowClass(hWnd) + " | pid=" + pid + " | " + title);
+            if (cls != "Chrome_WidgetWin_1") { other++; continue; }
+            string title = WindowTitle(hWnd);
+            bool extensions = !string.IsNullOrEmpty(title) && title.IndexOf("Extensions", StringComparison.OrdinalIgnoreCase) >= 0;
+            lines.Add(cls + " | pid=" + pid + (extensions ? " | Extensions" : " | Chrome"));
         }
+        if (other > 0) lines.Add("other-visible-windows=" + other);
         return lines.ToArray();
+    }
+
+    static bool InstallerControlName(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return false;
+        string[] keep = {
+            "Developer mode", "Load unpacked", "Ziggy's Giveaway Picker", "2.0.0",
+            "Extensions", "Select Folder", "Select", "OK", "Cancel", "Remove",
+            "Add extension", "Accept permissions", "Allow", "Allow on all websites"
+        };
+        foreach (string item in keep)
+        {
+            if (name.IndexOf(item, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+        }
+        return false;
     }
 
     public static string[] DescribeControls(AutomationElement root, int limit)
     {
         List<string> lines = new List<string>();
         if (root == null) return lines.ToArray();
-        lines.Add("ROOT | " + SafeTypeName(root) + " | " + SafeName(root));
+        lines.Add("ROOT | " + SafeTypeName(root));
         int count = 0;
         foreach (AutomationElement item in Descendants(root))
         {
             string name = SafeName(item);
-            if (string.IsNullOrWhiteSpace(name)) continue;
-            lines.Add(SafeTypeName(item) + " | id=" + SafeId(item) + " | " + name);
+            string id = SafeId(item);
+            if (!InstallerControlName(name) && id != "enableToggle" && id != "searchInput" && id != "name") continue;
+            if (id == "name" && !InstallerControlName(name)) continue;
+            lines.Add(SafeTypeName(item) + " | id=" + id + (InstallerControlName(name) ? " | " + name : ""));
             count++;
             if (count >= limit) break;
         }
@@ -1353,15 +1421,25 @@ function Select-ExtensionFolder {
     Write-Log ("Folder path written through UI Automation: {0}" -f $wrote)
     if (-not $wrote) {
         Write-Log 'Using keyboard fallback for the folder picker.'
-        [System.Windows.Forms.Clipboard]::SetText($Folder)
-        [GiveawayChromeUi]::FocusWindow($dialogHwnd)
-        Start-Sleep -Milliseconds 200
-        [GiveawayChromeUi]::SendKeysToForeground('^l')
-        Start-Sleep -Milliseconds 200
-        [GiveawayChromeUi]::SendKeysToForeground('^a')
-        [GiveawayChromeUi]::SendKeysToForeground('^v')
-        [GiveawayChromeUi]::SendKeysToForeground('{ENTER}')
-        Start-Sleep -Milliseconds 600
+        $clipboardBackup = $null
+        try { $clipboardBackup = [System.Windows.Forms.Clipboard]::GetDataObject() } catch { $clipboardBackup = $null }
+        try {
+            [System.Windows.Forms.Clipboard]::SetText($Folder)
+            [GiveawayChromeUi]::FocusWindow($dialogHwnd)
+            Start-Sleep -Milliseconds 200
+            [GiveawayChromeUi]::SendKeysToForeground('^l')
+            Start-Sleep -Milliseconds 200
+            [GiveawayChromeUi]::SendKeysToForeground('^a')
+            [GiveawayChromeUi]::SendKeysToForeground('^v')
+            [GiveawayChromeUi]::SendKeysToForeground('{ENTER}')
+            Start-Sleep -Milliseconds 600
+        } finally {
+            if ($null -ne $clipboardBackup) {
+                try { [System.Windows.Forms.Clipboard]::SetDataObject($clipboardBackup, $true) } catch {
+                    Write-Log 'Could not restore the previous clipboard contents.' 'WARN'
+                }
+            }
+        }
     }
     $select = [GiveawayChromeUi]::FindButton($dialog, @('Select Folder', 'Select', 'OK'))
     if (-not $select) {
@@ -1404,18 +1482,16 @@ function Find-PermissionApproveButton {
     $chrome = Get-ChromeAutomationRoot
     if ($chrome) { $roots.Add($chrome) | Out-Null }
     foreach ($hwnd in [GiveawayChromeUi]::TopWindows()) {
-        $title = [GiveawayChromeUi]::WindowTitle($hwnd)
-        if ($title -eq 'Extensions - Google Chrome') { continue }
+        if ([GiveawayChromeUi]::WindowClass($hwnd) -ne 'Chrome_WidgetWin_1') { continue }
         $root = [GiveawayChromeUi]::FromHandle($hwnd)
         if ($root) { $roots.Add($root) | Out-Null }
     }
-    if ($chrome) { $roots.Add($chrome) | Out-Null }
 
     $approveNames = @('Add extension', 'Accept permissions', 'Allow', 'Allow on all websites')
     foreach ($root in $roots) {
         $hasExtension = [GiveawayChromeUi]::TreeContains($root, $ExtensionName)
         $hasDialogText = $false
-        foreach ($text in @('wants to', 'read and change all your data', 'Accept permissions', 'Add extension', 'added to Chrome')) {
+        foreach ($text in @('read and change all your data', 'Accept permissions', 'Add extension', 'added to Chrome')) {
             if ([GiveawayChromeUi]::TreeContains($root, $text)) { $hasDialogText = $true; break }
         }
         if (-not ($hasExtension -and $hasDialogText)) { continue }
@@ -1563,7 +1639,6 @@ try {
     Write-Log ("Log: {0}" -f $script:LogPath)
     Write-Log ("PowerShell: {0}" -f $PSVersionTable.PSVersion)
     Write-Log ("OS: {0}" -f $env:OS)
-    Write-Log ("User: {0}" -f $env:USERNAME)
     Write-Log ("Apartment: {0}" -f [System.Threading.Thread]::CurrentThread.GetApartmentState())
     Write-Log 'Chrome will not be closed.'
 

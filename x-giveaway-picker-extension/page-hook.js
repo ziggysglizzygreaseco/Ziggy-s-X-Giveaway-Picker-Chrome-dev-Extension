@@ -10,8 +10,15 @@
   globalThis.__zgPageHook = true;
 
   const HANDLE = /^[A-Za-z0-9_]{1,15}$/;
+  let scanActive = false;
+  window.addEventListener('message', ev => {
+    if (ev.source !== window || ev.origin !== window.location.origin) return;
+    const m = ev.data;
+    if (!m || m.source !== 'zg-hook-ctl') return;
+    scanActive = !!m.active;
+  });
   const emit = payload => {
-    try { window.postMessage({source:'zg-page-hook', ...payload}, '*'); } catch {}
+    try { window.postMessage({source:'zg-page-hook', ...payload}, window.location.origin); } catch {}
   };
 
   function endpointKind(url) {
@@ -123,13 +130,19 @@
       try {
         const req = args[0];
         const url = typeof req === 'string' ? req : (req && req.url) || '';
-        if (/\/i\/api\/|graphql/i.test(url)) {
-          const copy = res.clone();
-          const status = res.status;
-          copy.text().then(text => {
-            if (!text) return;
-            try { fromResponse(url, JSON.parse(text), status); } catch {}
-          }).catch(() => {});
+        if (!scanActive) {
+          /* idle X tabs: do not clone or parse API bodies */
+        } else if (/\/i\/api\/|graphql/i.test(url)) {
+          if (endpointKind(url) === 'other' && res.status !== 429) {
+            /* skip unrelated timelines, notifications, and messages */
+          } else {
+            const copy = res.clone();
+            const status = res.status;
+            copy.text().then(text => {
+              if (!text) return;
+              try { fromResponse(url, JSON.parse(text), status); } catch {}
+            }).catch(() => {});
+          }
         } else if (res.status === 429) emit({kind:'other', handles:[], tweetAuthors:[], rateLimited:true, moreAvailable:false, hasBottomCursor:false, hasMoreThreads:false, newItems:0});
       } catch {}
       return res;
@@ -147,8 +160,10 @@
     OrigXHR.prototype.send = function(...rest) {
       this.addEventListener('load', function() {
         try {
+          if (!scanActive) return;
           const url = String(this.__zgUrl || '');
           if (/\/i\/api\/|graphql/i.test(url) && this.responseText) {
+            if (endpointKind(url) === 'other' && this.status !== 429) return;
             fromResponse(url, JSON.parse(this.responseText), this.status);
           } else if (this.status === 429) {
             emit({kind:'other', handles:[], tweetAuthors:[], rateLimited:true, moreAvailable:false, hasBottomCursor:false, hasMoreThreads:false, newItems:0});
