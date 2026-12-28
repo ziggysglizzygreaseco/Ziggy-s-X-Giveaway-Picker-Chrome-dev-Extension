@@ -849,8 +849,10 @@ async function captureChipShot(token, chip, f) {
     // Keep the find/re-verify glow on the live page, but drop it before the hover screenshot.
     await chrome.tabs.sendMessage(tab.id, {type:'CLEAR_PROOF_HIGHLIGHT'}).catch(() => {});
     await delay(80);
-    // captureVisibleTab screenshots the active tab of the window, and Chrome rejects it
-    // unless the extension has <all_urls> (host access to x.com alone is not enough).
+    // captureVisibleTab screenshots the active tab of the window. Chrome 157 rejects it
+    // unless the extension has <all_urls> or activeTab. X host access alone is not enough,
+    // and activeTab only covers the tab that was active when the extension was invoked,
+    // not a later giveaway tab Pick opens. The check above still limits capture to that tab.
     await chrome.tabs.update(tab.id, {active:true});
     if (tab.windowId != null) await chrome.windows.update(tab.windowId, {focused:true}).catch(() => {});
     await assertGiveawayTabVisible(tab.id, tab.windowId);
