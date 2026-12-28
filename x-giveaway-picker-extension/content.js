@@ -10,19 +10,43 @@ if (globalThis.__zgReader) return; globalThis.__zgReader = true;
 globalThis.__zgExpandRe = /^(show (probable|probably) spam|show additional replies|show more replies|view hidden replies|show hidden replies|show replies|show this thread|show more threads?|show \d+ more replies|show \d+ replies|view replies|\d+\s*replies?|show more)$/i;
 let aborted = false;
 // Handles and "more pages?" hints forwarded by page-hook.js (no tokens).
+const HOOK_HANDLE_MAX = 20000, HOOK_AUTHOR_MAX = 20000;
 const hook = {handles:new Set(), tweetAuthors:[], moreAvailable:false, hasMoreThreads:false, rateLimited:false, kinds:new Set()};
+let hookListening = false;
+const hookHandle = h => {
+  const n = String(h || '').trim().replace(/^@+/, '').toLowerCase();
+  return /^[a-z0-9_]{1,15}$/.test(n) ? n : null;
+};
+function setHookListening(on) {
+  hookListening = !!on;
+  try { window.postMessage({source:'zg-hook-ctl', active:hookListening}, location.origin); } catch {}
+}
 window.addEventListener('message', ev => {
-  if (ev.source !== window) return;
+  if (ev.source !== window || ev.origin !== location.origin) return;
   const m = ev.data;
-  if (!m || m.source !== 'zg-page-hook') return;
+  if (!m || m.source !== 'zg-page-hook' || !hookListening) return;
   if (m.rateLimited) hook.rateLimited = true;
   // Overwrite (do not sticky-OR): a later GraphQL page without "more" must be able to clear these,
   // or second-pass verification never reaches the idle stop and looks hung.
   if ('moreAvailable' in m) hook.moreAvailable = !!m.moreAvailable;
   if ('hasMoreThreads' in m) hook.hasMoreThreads = !!m.hasMoreThreads;
   if (m.kind) hook.kinds.add(m.kind);
-  for (const h of m.handles || []) hook.handles.add(h);
-  if (Array.isArray(m.tweetAuthors)) hook.tweetAuthors.push(...m.tweetAuthors);
+  if (Array.isArray(m.handles)) {
+    const n = Math.min(m.handles.length, 2000);
+    for (let i = 0; i < n && hook.handles.size < HOOK_HANDLE_MAX; i++) {
+      const h = hookHandle(m.handles[i]);
+      if (h) hook.handles.add(h);
+    }
+  }
+  if (Array.isArray(m.tweetAuthors)) {
+    const n = Math.min(m.tweetAuthors.length, 2000);
+    for (let i = 0; i < n && hook.tweetAuthors.length < HOOK_AUTHOR_MAX; i++) {
+      const t = m.tweetAuthors[i] || {};
+      const h = hookHandle(t.h);
+      if (!h) continue;
+      hook.tweetAuthors.push({id:String(t.id || ''), h, inReplyTo:t.inReplyTo || null, conversationId:t.conversationId || null});
+    }
+  }
 });
 function hookHandles(mode, postId) {
   if (['likes','retweets','following','followers'].includes(mode)) return [...hook.handles];
@@ -105,19 +129,34 @@ function expandLabel(el) {
   const t=text(el), al=(el.getAttribute('aria-label')||'').trim();
   return t || al.toLowerCase();
 }
+function expandAnchorSafe(target) {
+  const anchor = target?.closest?.('a[href]') || (target?.matches?.('a[href]') ? target : null);
+  if (!anchor) return true;
+  try {
+    const href = String(anchor.getAttribute('href') || '').trim();
+    if (!href || href === '#' || href.startsWith('#')) return true;
+    const u = new URL(href, location.origin);
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
+    const host = u.hostname.toLowerCase();
+    if (!['x.com','www.x.com','mobile.x.com','twitter.com','www.twitter.com','mobile.twitter.com'].includes(host)) return false;
+    const here = new URL(location.href);
+    return u.pathname === here.pathname;
+  } catch { return false; }
+}
 function expandHidden(diag,clicked) {
   const root=primary();
   const controls=[...root.querySelectorAll('button,[role="button"],a[href],span,[role="link"]')].filter(visible);
   let count=0;
   for(const el of controls) {
     if(el.closest('[data-testid="sidebarColumn"],header,nav,[data-testid="DMDrawer"]')) continue;
+    if(el.closest('[data-testid="tweetText"],[data-testid="card.wrapper"]')) continue;
     if(isEngagementControl(el)) continue;
     const label=expandLabel(el);
     if(!EXPAND_RE.test(label)) continue;
     // Bare "Show more" is used in sidebars and bios; only accept it near a tweet / conversation.
     if(/^show more$/i.test(label) && !el.closest('article[data-testid="tweet"],[aria-label*="eplies" i],[aria-label*="onversation" i],main')) continue;
     const target=el.closest('button,[role="button"],a[href]') || el;
-    if(clicked.has(target) || isEngagementControl(target)) continue;
+    if(clicked.has(target) || isEngagementControl(target) || !expandAnchorSafe(target)) continue;
     check();target.click();clicked.add(target);count++;diag.spamClicks++;
     diag.spamControlFound=true;diag.expandClicks=(diag.expandClicks||0)+1;
   }
@@ -178,6 +217,8 @@ function resetHook() {
 }
 async function collect(mode,opts) {
   resetHook();
+  setHookListening(true);
+  try {
   const all=new Set(), seen=new Set(), hints={}, clicked=new Set();
   const want=opts.want ? new Set(opts.want):null;
   const diag={spamClicks:0,spamControlFound:false,allRepliesClicked:false,capped:false,endReason:'idle',rounds:0,scrolls:0};
@@ -189,8 +230,10 @@ async function collect(mode,opts) {
   const max=opts.maxRounds||1800, maxIdle=opts.maxIdleRounds||18;
   const absorbHook=()=>{
     for(const h of hookHandles(mode,opts.postId)) {
-      seen.add(h);
-      if(!want || want.has(h)) all.add(h);
+      const handleName = hookHandle(h);
+      if (!handleName) continue;
+      seen.add(handleName);
+      if(!want || want.has(handleName)) all.add(handleName);
     }
     if(hook.rateLimited) diag.rateLimited=true;
     if(hook.moreAvailable) diag.moreAvailable=true;
@@ -280,6 +323,7 @@ async function collect(mode,opts) {
   if(round>=max) {diag.capped=true;diag.endReason='safety-cap';}
   diag.rowsSeen=seen.size; // 0 rows = list empty/unavailable (V1.0 second pass treats as inconclusive)
   return {ok:true,handles:[...all],followHints:hints,diagnostics:diag};
+  } finally { setHookListening(false); }
 }
 // Header "Follows you" only. Timeline/bio text and plain Follow/Following buttons are never proof.
 // Testid match is case-insensitive (X uses userFollowIndicator). Text beside the handle also counts.
@@ -528,6 +572,8 @@ function listModeFor(kind) {
 async function findProof(opts) {
   aborted = false;
   resetHook();
+  setHookListening(true);
+  try {
   const handle = String(opts.handle || '').toLowerCase();
   const kind = String(opts.kind || '');
   if (!/^[a-z0-9_]{1,15}$/.test(handle)) return {ok:false, error:'Invalid handle.'};
@@ -581,23 +627,27 @@ async function findProof(opts) {
   highlightProof(el);
   await wait(150);
   return {ok:true, found:true, href, handle, kind, rect: proofRect(el)};
+  } finally { setHookListening(false); }
 }
-function pageMatchesProof(kind) {
+function pageMatchesProof(spec) {
+  const kind = spec?.kind;
   const p = location.pathname.toLowerCase();
-  if (kind === 'like') return /\/status\/\d+\/likes\/?$/.test(p);
-  if (kind === 'repost' || kind === 'repostOrQuote') return /\/status\/\d+\/(retweets|quotes)\/?$/.test(p);
-  if (kind === 'quote') return /\/status\/\d+(\/quotes)?\/?$/.test(p);
-  if (kind === 'comment') return /\/status\/\d+\/?$/.test(p);
-  if (kind === 'follow') return /^\/[a-z0-9_]{1,15}\/?$/.test(p);
+  const postId = spec?.postId ? String(spec.postId) : '';
+  const handle = String(spec?.handle || '').toLowerCase();
+  if (kind === 'like') return postId ? p.includes(`/status/${postId}/likes`) : /\/status\/\d+\/likes\/?$/.test(p);
+  if (kind === 'repost' || kind === 'repostOrQuote') return postId ? (p.includes(`/status/${postId}/retweets`) || p.includes(`/status/${postId}/quotes`)) : /\/status\/\d+\/(retweets|quotes)\/?$/.test(p);
+  if (kind === 'quote') return postId ? (p.includes(`/status/${postId}`) && (/\/status\/\d+\/?$/.test(p) || /\/quotes\/?$/.test(p))) : /\/status\/\d+(\/quotes)?\/?$/.test(p);
+  if (kind === 'comment') return postId ? new RegExp(`/status/${postId}/?$`).test(p) : /\/status\/\d+\/?$/.test(p);
+  if (kind === 'follow') return handle ? (p === `/${handle}` || p === `/${handle}/`) : /^\/[a-z0-9_]{1,15}\/?$/.test(p);
   return false;
 }
 async function maybeHighlightFromPage() {
   const fromHash = parseProofHash();
   let armed = null;
   try { armed = (await chrome.runtime.sendMessage({type:'GET_ARMED_PROOF'}))?.proof || null; } catch {}
-  const spec = fromHash || (armed && pageMatchesProof(armed.kind) ? armed : null);
+  const spec = fromHash || (armed && pageMatchesProof(armed) ? armed : null);
   if (!spec?.handle || !spec?.kind) return;
-  try { await findProof({handle: spec.handle, kind: spec.kind, postId: spec.postId, maxRounds: 80, timeoutMs: 45000}); } catch {}
+  try { await findProof({handle: spec.handle, kind: spec.kind, postId: spec.postId, maxRounds: 80, timeoutMs: 45000}); } catch { setHookListening(false); }
 }
 chrome.runtime.onMessage.addListener((msg,sender,reply)=>{
   if(sender.id!==chrome.runtime.id) return;

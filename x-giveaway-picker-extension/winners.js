@@ -58,6 +58,16 @@ function previewNote(h, chip) {
   if (st === 'failed') return 'Screenshot capture failed.';
   return 'Screenshot not ready yet.';
 }
+function safeChipHref(href) {
+  try {
+    const u = new URL(String(href || ''), 'https://x.com');
+    if (u.protocol !== 'https:' || !['x.com','www.x.com','mobile.x.com','twitter.com','www.twitter.com','mobile.twitter.com'].includes(u.hostname.toLowerCase())) return null;
+    return u.href;
+  } catch { return null; }
+}
+function postIdFromHref(href) {
+  try { return String(href || '').match(/\/status\/(\d+)/)?.[1] || null; } catch { return null; }
+}
 function bindChipPreview(el, h, chip) {
   el.addEventListener('mouseenter', () => {
     const shot = shotFor(h, chip);
@@ -76,7 +86,7 @@ function bindChipPreview(el, h, chip) {
       return;
     }
     if (chip.handle && chip.proof) {
-      chrome.runtime.sendMessage({type:'ARM_PROOF', handle:chip.handle, kind:chip.proof}).catch(() => {});
+      chrome.runtime.sendMessage({type:'ARM_PROOF', handle:chip.handle, kind:chip.proof, postId:postIdFromHref(chip.href)}).catch(() => {});
     }
   });
 }
@@ -88,11 +98,12 @@ function winnerItem(h, chips = [], detail) {
   badge.textContent = verified ? 'VERIFIED' : 'NEEDS REVIEW';
   const box = document.createElement('div'); box.className = 'action-chips';
   for (const c of chips) {
-    const chip = document.createElement(c.href ? 'a' : 'span');
+    const href = safeChipHref(c.href);
+    const chip = document.createElement(href ? 'a' : 'span');
     chip.className = 'action ' + (c.review ? 'review' : c.ok ? 'ok' : 'no');
     chip.textContent = (c.review ? '⚠ ' : c.ok ? '✓ ' : '✗ ') + c.label;
     if (c.title) chip.title = c.title;
-    if (c.href) {chip.href = c.href; chip.target = '_blank'; chip.rel = 'noreferrer';}
+    if (href) {chip.href = href; chip.target = '_blank'; chip.rel = 'noreferrer';}
     if (c.ok === false && c.proof) chip.title = (c.title ? c.title + ' · ' : '') + 'Click to re-check this action';
     if (c.proof) bindChipPreview(chip, h, c);
     box.append(chip);
@@ -234,10 +245,13 @@ async function downloadWinnerImage() {
 async function loadProofs(giveawayId) {
   proofShots = {}; proofStatus = {};
   if (!giveawayId) return;
-  const {zgProofCache} = await chrome.storage.local.get('zgProofCache');
-  const g = (zgProofCache?.giveaways || []).find(x => x.id === giveawayId);
-  proofShots = g?.shots || {};
+  const key = `zgProof:${giveawayId}`;
+  const saved = await chrome.storage.local.get([key, 'zgProofCache']);
+  const g = saved[key] || (saved.zgProofCache?.giveaways || []).find(x => x.id === giveawayId);
+  proofShots = {...(g?.shots || {})};
   proofStatus = g?.shotStatus || {};
+  const folderShots = await zgReadFolderShots(giveawayId).catch(() => ({}));
+  proofShots = {...(folderShots || {}), ...proofShots};
 }
 
 async function load() {
@@ -278,6 +292,6 @@ $('btnDownloadImg').onclick = () => downloadWinnerImage().catch(e => { $('status
 window.addEventListener('scroll', hidePreview, true);
 // Stay in sync with redraws/second-pass updates from the picker.
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && (changes.zgWinners || changes.zgState || changes.zgProofCache)) load().catch(fail);
+  if (area === 'local' && (changes.zgWinners || changes.zgState || changes.zgProofCache || changes.zgProofIndex || Object.keys(changes).some(k => k.startsWith('zgProof:')))) load().catch(fail);
 });
 load().catch(fail);

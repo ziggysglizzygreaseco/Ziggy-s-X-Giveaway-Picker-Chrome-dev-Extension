@@ -14,6 +14,10 @@
       <div id="settings" class="settings hidden">
         <label class="row"><input id="separateTab" type="checkbox" role="switch" checked /> Also open picker in a separate tab</label>
         <button id="openPanel" class="quiet">Open picker tab</button>
+        <button id="chooseShotFolder" class="quiet" type="button">Choose screenshot folder</button>
+        <button id="allowShotFolder" class="quiet hidden" type="button">Allow screenshot folder</button>
+        <button id="clearShotFolder" class="quiet" type="button">Keep screenshots in Chrome only</button>
+        <p id="shotFolderStatus" class="hint">Screenshots stay in Chrome until you choose a folder. The last three giveaways are kept, including redraws.</p>
         <p id="version" class="version" aria-label="Extension version"></p>
       </div>
       <h1 class="title">Ziggy's Giveaway Picker - <a class="credit" href="https://x.com/ZiggysGlizzy" target="_blank" rel="noreferrer">Made by @ZiggysGlizzy on X</a></h1>
@@ -105,6 +109,7 @@
     </footer>
   </div>
 
+  <script src="proof-folder.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

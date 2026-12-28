@@ -18,7 +18,15 @@ function paintRepostMode(mode){
   for(const [value,id] of Object.entries(REPOST_MODE_IDS)) if($(id)) $(id).checked=value===m;
 }
 const normalize=h=>h.trim().replace(/^@+/,'').toLowerCase();
-const validHandle=h=>/^[a-z0-9_]{1,15}$/.test(h);
+const PROTO_HANDLE_KEYS=new Set(['__proto__','prototype','constructor','tostring','valueof','hasownproperty','isprototypeof','propertyisenumerable','tolocalestring']);
+const validHandle=h=>/^[a-z0-9_]{1,15}$/.test(h)&&!PROTO_HANDLE_KEYS.has(h);
+function safeChipHref(href){
+  try{
+    const u=new URL(String(href||''),'https://x.com');
+    if(u.protocol!=='https:'||!['x.com','www.x.com','mobile.x.com','twitter.com','www.twitter.com','mobile.twitter.com'].includes(u.hostname.toLowerCase())) return null;
+    return u.href;
+  }catch{return null;}
+}
 const isPopup=!document.body.classList.contains('full-page');
 // Reads {user} from https://x.com/{user}/status/{id} (twitter.com accepted too).
 function postAuthor(url) {
@@ -231,7 +239,7 @@ function renderCoverage(s) {
 const ACTION_NAMES={liked:'likes',reposted:'reposts',quoted:'quotes',repostOrQuote:'repost-or-quote (combined)',commented:'replies'};
 function renderSweepLog(s) {
   const box=$('sweepLog'),log=s.sweepLog;box.replaceChildren();
-  if(!log||!log.entries?.length) return;
+  if(!log||(!log.entries?.length&&!log.posts?.length)) return;
   const p=(t,cls='')=>{const e=document.createElement('p');e.className='cov '+cls;e.textContent=t;box.append(e);};
   const paintEntries=(entries,sweeps)=>{
     for(const e of entries||[]) {
@@ -277,10 +285,11 @@ function verifyFollowage(h,s) {
 function actionChips(list=[]) {
   const box=document.createElement('div');box.className='action-chips';
   for(const c of list) {
-    const chip=document.createElement(c.href?'a':'span');
+    const href=safeChipHref(c.href);
+    const chip=document.createElement(href?'a':'span');
     chip.className='action '+(c.review?'review':c.ok?'ok':'no');
     chip.textContent=(c.review?'⚠ ':c.ok?'✓ ':'✗ ')+c.label;if(c.title) chip.title=c.title;
-    if(c.href) {chip.href=c.href;chip.target='_blank';chip.rel='noreferrer';}
+    if(href) {chip.href=href;chip.target='_blank';chip.rel='noreferrer';}
     box.append(chip);
   }
   return box;
@@ -307,6 +316,40 @@ const closePopup=()=>{if(isPopup) window.close();};
 $('separateTab').onchange=()=>send('SET_SETTINGS',{separateTab:$('separateTab').checked})
   .then(()=>{if($('separateTab').checked) closePopup();}).catch(error);
 $('openPanel').onclick=()=>send('OPEN_PANEL').then(closePopup).catch(error);
+async function paintShotFolder() {
+  const status = $('shotFolderStatus');
+  const allow = $('allowShotFolder');
+  if (!status) return;
+  const info = await zgProofFolderStatus().catch(() => ({chosen:false, permission:'missing'}));
+  if (!info.chosen) {
+    status.textContent = 'Screenshots stay in Chrome until you choose a folder. The last three giveaways are kept, including redraws.';
+    allow?.classList.add('hidden');
+    return;
+  }
+  if (info.permission === 'granted') {
+    status.textContent = `Screenshot folder: ${info.name}. Last three giveaways only, including redraws.`;
+    allow?.classList.add('hidden');
+    return;
+  }
+  status.textContent = `Screenshot folder ${info.name} needs permission again. Hover still uses the Chrome copy until you allow it.`;
+  allow?.classList.remove('hidden');
+}
+$('chooseShotFolder')?.addEventListener('click', () => {
+  zgChooseProofFolder().then(paintShotFolder).catch(e => {
+    if ($('shotFolderStatus')) $('shotFolderStatus').textContent = e.message || String(e);
+  });
+});
+$('allowShotFolder')?.addEventListener('click', () => {
+  zgReadyProofFolder(true).then(paintShotFolder).catch(e => {
+    if ($('shotFolderStatus')) $('shotFolderStatus').textContent = e.message || String(e);
+  });
+});
+$('clearShotFolder')?.addEventListener('click', () => {
+  zgClearProofFolder().then(paintShotFolder).catch(e => {
+    if ($('shotFolderStatus')) $('shotFolderStatus').textContent = e.message || String(e);
+  });
+});
+paintShotFolder().catch(() => {});
 // Collect / Pick: flush pending chip text, save, then hand the job to the service worker.
 async function run(type) {
   if(busy||launching)return;
