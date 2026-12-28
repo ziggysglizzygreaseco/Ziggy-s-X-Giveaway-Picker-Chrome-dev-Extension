@@ -316,6 +316,40 @@ const closePopup=()=>{if(isPopup) window.close();};
 $('separateTab').onchange=()=>send('SET_SETTINGS',{separateTab:$('separateTab').checked})
   .then(()=>{if($('separateTab').checked) closePopup();}).catch(error);
 $('openPanel').onclick=()=>send('OPEN_PANEL').then(closePopup).catch(error);
+async function paintShotFolder() {
+  const status = $('shotFolderStatus');
+  const allow = $('allowShotFolder');
+  if (!status) return;
+  const info = await zgProofFolderStatus().catch(() => ({chosen:false, permission:'missing'}));
+  if (!info.chosen) {
+    status.textContent = 'Screenshots stay in Chrome until you choose a folder. The last three giveaways are kept, including redraws.';
+    allow?.classList.add('hidden');
+    return;
+  }
+  if (info.permission === 'granted') {
+    status.textContent = `Screenshot folder: ${info.name}. Last three giveaways only, including redraws.`;
+    allow?.classList.add('hidden');
+    return;
+  }
+  status.textContent = `Screenshot folder ${info.name} needs permission again. Hover still uses the Chrome copy until you allow it.`;
+  allow?.classList.remove('hidden');
+}
+$('chooseShotFolder')?.addEventListener('click', () => {
+  zgChooseProofFolder().then(paintShotFolder).catch(e => {
+    if ($('shotFolderStatus')) $('shotFolderStatus').textContent = e.message || String(e);
+  });
+});
+$('allowShotFolder')?.addEventListener('click', () => {
+  zgReadyProofFolder(true).then(paintShotFolder).catch(e => {
+    if ($('shotFolderStatus')) $('shotFolderStatus').textContent = e.message || String(e);
+  });
+});
+$('clearShotFolder')?.addEventListener('click', () => {
+  zgClearProofFolder().then(paintShotFolder).catch(e => {
+    if ($('shotFolderStatus')) $('shotFolderStatus').textContent = e.message || String(e);
+  });
+});
+paintShotFolder().catch(() => {});
 // Collect / Pick: flush pending chip text, save, then hand the job to the service worker.
 async function run(type) {
   if(busy||launching)return;

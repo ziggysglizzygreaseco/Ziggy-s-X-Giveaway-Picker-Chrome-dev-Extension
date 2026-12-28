@@ -87,6 +87,7 @@ This version is about a more reliable Collect, plus a plain-English choice for c
 - **Hover screenshots actually capture:** Chrome blocked `captureVisibleTab` unless the extension had `<all_urls>` (X host access alone was not enough), so every chip hover said capture failed. V2.0 adds that permission so the cropped proof shot can be taken. After loading this version, approve the new permission if Chrome asks. Later versions stay on 2.x.
 - Green-chip links, red-chip re-check, Pick finish, and the chip-clipping fix stay as in V1.11.
 - **Hover screenshots have no glow:** the cropped hover image is taken after the proof highlight is cleared. Finding a proof and re-verifying an action still glow on the X page.
+- **Optional screenshot folder:** in the ⚙ menu, Choose screenshot folder lets you point at a local folder. Chrome asks before the extension can write there. Shots are still kept in Chrome so hover works if that folder is not allowed. Only the last three giveaways are kept, and redraws stay on the same giveaway.
 
 ## Limits
 - X controls what it shows. Lists can load slowly, be hidden, or be incomplete, and page layouts change.

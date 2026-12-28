@@ -248,8 +248,10 @@ async function loadProofs(giveawayId) {
   const key = `zgProof:${giveawayId}`;
   const saved = await chrome.storage.local.get([key, 'zgProofCache']);
   const g = saved[key] || (saved.zgProofCache?.giveaways || []).find(x => x.id === giveawayId);
-  proofShots = g?.shots || {};
+  proofShots = {...(g?.shots || {})};
   proofStatus = g?.shotStatus || {};
+  const folderShots = await zgReadFolderShots(giveawayId).catch(() => ({}));
+  proofShots = {...(folderShots || {}), ...proofShots};
 }
 
 async function load() {

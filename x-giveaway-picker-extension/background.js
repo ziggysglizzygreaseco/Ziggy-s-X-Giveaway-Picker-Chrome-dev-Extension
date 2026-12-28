@@ -5,6 +5,7 @@
  * to read handles from the rendered page, and never posts, follows, likes or DMs.
  */
 'use strict';
+importScripts('proof-folder.js');
 
 
 const DEFAULT_FORM = {postUrl:'', requireFollow:true, followHandles:[], requireLike:true,
@@ -717,8 +718,10 @@ async function readGiveawayProofs(id) {
   if (!id) return {id, shots:{}, shotStatus:{}};
   const key = proofGiveawayKey(id);
   const saved = await chrome.storage.local.get(key);
-  const rec = saved[key];
-  return rec && rec.id === id ? rec : {id, shots:{}, shotStatus:{}};
+  const rec = saved[key] && saved[key].id === id ? saved[key] : {id, shots:{}, shotStatus:{}};
+  const folderShots = await zgReadFolderShots(id).catch(() => ({}));
+  const shots = {...(folderShots || {}), ...(rec.shots || {})};
+  return {...rec, id, shots, shotStatus: rec.shotStatus || {}};
 }
 async function rememberGiveaway(id, extra={}) {
   if (!id) return;
@@ -732,6 +735,10 @@ async function rememberGiveaway(id, extra={}) {
   const index = kept.slice(-PROOF_CACHE_LIMIT);
   await chrome.storage.local.set({[proofGiveawayKey(id)]: next, zgProofIndex:{ids:index}});
   if (drop.length) await chrome.storage.local.remove(drop.map(proofGiveawayKey));
+  for (const [shotId, dataUrl] of Object.entries(extra.shots || {})) {
+    await zgWriteFolderShot(id, shotId, dataUrl).catch(() => {});
+  }
+  await zgSyncProofFolders(index).catch(() => {});
 }
 async function setArmedProof(proof) {
   armedProof = proof;

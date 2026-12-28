@@ -180,6 +180,8 @@ header h1.title .credit:hover { text-decoration: underline; }
 
 /* Version line in the ⚙ menu. */
 .version { margin: 8px 0 0; color: var(--muted); font-size: 11px; }
+#chooseShotFolder, #allowShotFolder, #clearShotFolder { display: block; width: 100%; margin-top: 6px; }
+#shotFolderStatus { margin-top: 6px; }
 
 /* V1.0: needs-review chips (clickable), status badges and per-winner Redraw. */
 .action.review { color: #ffb020; border-color: #ffb020; background: rgba(255, 176, 32, 0.14); text-decoration: none; }
